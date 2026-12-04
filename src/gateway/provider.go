@@ -17,11 +17,12 @@ import (
 // 现有 Qoder 服务(:2323)本身就是兼容端点，因此它也走本客户端。
 // 密钥不固定在客户端上：每次调用按供应商密钥池轮询选出后传入。
 type upstream struct {
-	id      string
-	name    string
-	baseURL string
-	tr      *http.Transport
-	http    *http.Client
+	id            string
+	name          string
+	baseURL       string
+	tr            *http.Transport
+	http          *http.Client
+	modelsHeaders map[string]string // 拉取 /models 时的自定义请求头
 }
 
 // newProxyTransport 克隆 DefaultTransport；proxy 非空且合法时挂 Proxy 函数，
@@ -48,10 +49,11 @@ func newUpstream(p Provider, chatTimeout, modelsTimeout time.Duration) *upstream
 	}
 	tr := newProxyTransport(p.Proxy)
 	return &upstream{
-		id:      p.ID,
-		name:    p.Name,
-		baseURL: base,
-		tr:      tr,
+		id:            p.ID,
+		name:          p.Name,
+		baseURL:       base,
+		tr:            tr,
+		modelsHeaders: p.ModelsHeaders,
 		http: &http.Client{
 			Timeout:  chatTimeout,
 			Transport: tr,
@@ -108,6 +110,12 @@ func (u *upstream) Models(ctx context.Context, key string) ([]remoteModel, error
 	}
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	// 自定义请求头（用于某些上游 /models 需额外鉴权；可覆盖上面的 Authorization）
+	for k, v := range u.modelsHeaders {
+		if h := strings.TrimSpace(k); h != "" {
+			req.Header.Set(h, v)
+		}
 	}
 	client := &http.Client{Timeout: 20 * time.Second, Transport: u.tr}
 	resp, err := client.Do(req)

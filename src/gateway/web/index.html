@@ -577,8 +577,17 @@ print(resp.choices[0].message.content)</pre>
           <p class="guide-p">例：A(权重 3, 优先级 0) + B(权重 1, 优先级 1) → 约 75% 请求走 A；A 失败/冷却/满载时转 B。</p>
         </div>
         <div class="card" id="g-5">
-          <div class="card-head"><h3>⑤ 密钥池：并发与限流</h3></div>
-          <p class="guide-p">同一供应商的多把 key 按权重轮询分流；单 key 失败（401/402/403/408/429/5xx/网络错误）自动冷却并轮换下一把，冷却结束自动回归。</p>
+          <div class="card-head"><h3>⑤ 密钥池：负载策略、并发与限流</h3></div>
+          <p class="guide-p">同一供应商的多把 key 按<b>该供应商配置的负载策略</b>分流；单 key 失败（401/402/403/408/429/5xx/网络错误）自动冷却并轮换下一把，冷却结束自动回归。</p>
+          <p class="guide-p"><b>负载策略（在供应商编辑弹窗配置，每个供应商独立）：</b></p>
+          <ul class="guide-steps">
+            <li><b>round-robin 加权轮询</b>（默认）：按每把 key 的权重分流，平滑轮转。</li>
+            <li><b>least-inflight 最少并发</b>：把新请求发给当前并发最少的 key，适合 key 性能不一致的场景。</li>
+            <li><b>sticky 会话粘性</b>：同一会话（X-Session-Id 或最后一条 user 消息哈希）尽量命中同一把 key，对支持 prompt cache 的上游可提高缓存命中；「粘性上限」控制同会话连续命中同一 key 的次数，超过后重新选路，0=不限。</li>
+            <li><b>模型目录请求头</b>：在供应商编辑弹窗填写，仅「获取模型列表」的 GET /models 使用。某些上游要求额外鉴权头（如 <code>X-Api-Key: …</code>）；留空则只用密钥池第一把 key 作 Bearer 认证。</li>
+            <li><b>最大尝试密钥数</b>：一次请求最多换几把 key（默认 5）。</li>
+            <li><b>优先级</b>：数字小者优先，同优先级才按策略分流；用于把主用 key 和备用 key 分组。</li>
+          </ul>
           <p class="guide-p"><b>每把 key 可设三项限流参数（0=不限）：</b></p>
           <ul class="guide-steps">
             <li><b>最大并发</b>：该 key 同时处理的上限。新请求选 key 时跳过已满载的 key，自动落到下一把；<b>全部 key 满载时返回 429</b>（请稍后重试）。面板新建的 key 默认 3。</li>
@@ -649,7 +658,7 @@ print(resp.choices[0].message.content)</pre>
 
 <!-- 供应商编辑 -->
 <div class="overlay" id="mProvider" style="display:none">
-  <div class="modal" style="max-width:480px">
+  <div class="modal" style="max-width:860px">
     <div class="modal-title" id="mProviderTitle">新增供应商</div>
     <p class="modal-msg">OpenAI 兼容上游；Base URL 自动补 /v1。</p>
     <div class="form-row">
@@ -664,6 +673,11 @@ print(resp.choices[0].message.content)</pre>
       <label class="label">代理（可选）</label>
       <input id="fProvProxy" class="input" placeholder="http://mihomo:7890">
       <p class="field-hint">该供应商的上游调用经此代理转发，支持 http/https/socks5；留空 = 直连。注意须填「容器网络可达」的地址（127.0.0.1 是容器自身，不可用）；本机 mihomo 容器请用 http://mihomo:7890。</p>
+    </div>
+    <div class="form-row">
+      <label class="label">模型目录请求头（可选，仅「获取模型列表」时用）</label>
+      <textarea id="fProvModelsHeaders" class="input" rows="2" placeholder="X-Api-Key: sk-xxx&#10;Authorization: Bearer xxx" style="height:auto;padding:8px 11px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px"></textarea>
+      <p class="field-hint">某些上游 GET /models 需要额外鉴权头。每行一条「Header: 值」；留空则只用密钥池第一把 key 作 Authorization: Bearer。填 Authorization 会覆盖默认值。</p>
     </div>
     <div class="form-row">
       <label class="label">首字超时（秒，0/留空=跟随全局，-1=关闭）</label>
@@ -681,9 +695,31 @@ print(resp.choices[0].message.content)</pre>
       <p class="field-hint">首字超时/网络错误时，先在同一把密钥上重试，用尽后自动换密钥、换供应商。</p>
     </div>
     <div class="form-row">
-      <label class="label">API Key（每行一个，可配多个做密钥池）</label>
-      <textarea id="fProvKeys" class="input" rows="3" placeholder="sk-aaa...&#10;sk-bbb..." style="height:auto;padding:8px 11px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px"></textarea>
-      <p class="field-hint">同一平台多个 key 自动按权重轮询分流；单 key 失败（401/403/429/5xx）自动冷却并轮换下一把。</p>
+      <label class="label">密钥明细 *（多把 key 组成密钥池，可分别配置备注 / 权重 / 优先级 / 并发 / 限流）</label>
+      <div class="row" style="margin-bottom:8px">
+        <input id="newProvKeyVal" class="input input-sm" placeholder="粘贴 API Key" style="flex:2;min-width:200px">
+        <input id="newProvKeyNote" class="input input-sm" placeholder="备注（可选）" style="flex:1;min-width:120px">
+        <button class="btn btn-outline btn-sm" onclick="addProvKeyRow()"><span class="ic" data-ic="plus"></span>添加</button>
+      </div>
+      <div class="mlist" id="provKeyList" style="max-height:220px"></div>
+      <p class="field-hint">同一平台多个 key 自动按负载策略分流；单 key 失败（401/403/429/5xx）自动冷却并轮换下一把。新添加的 key 默认最大并发 3。</p>
+    </div>
+    <div class="form-row">
+      <label class="label">密钥池负载策略</label>
+      <select id="fProvKeyStrategy" class="select select-sm">
+        <option value="round-robin">round-robin（加权轮询，推荐默认）</option>
+        <option value="least-inflight">least-inflight（最少并发）</option>
+        <option value="sticky">sticky（会话粘性，利于上游缓存）</option>
+      </select>
+      <p class="field-hint">同一供应商多把 key 的分流方式：轮询按权重分流；最少并发把新请求给当前最空闲的 key；会话粘性让同一会话尽量命中同一把 key（对支持 prompt cache 的上游能提高缓存命中）。</p>
+    </div>
+    <div class="form-row">
+      <label class="label">密钥粘性上限（仅 sticky：同会话连续命中同一 key 的次数上限，0=不限）</label>
+      <input id="fProvKeySticky" class="input input-sm" type="number" min="0" value="0">
+    </div>
+    <div class="form-row">
+      <label class="label">最大尝试密钥数（一次请求最多换几把 key，默认 5）</label>
+      <input id="fProvKeyRetry" class="input input-sm" type="number" min="1" max="20" value="5">
     </div>
     <div class="form-row">
       <label class="label">备注</label>
@@ -729,9 +765,9 @@ print(resp.choices[0].message.content)</pre>
 
 <!-- 供应商密钥池 -->
 <div class="overlay" id="mKeys" style="display:none">
-  <div class="modal" style="max-width:720px">
+  <div class="modal" style="max-width:800px">
     <div class="modal-title">密钥池 <span class="muted-xs" id="mKeysProv"></span></div>
-    <p class="modal-msg">同平台多 key 按权重轮询分流；失败 key 自动冷却摘除，恢复后自动回归。每把 key 可设「最大并发」与「时间窗限流（次数/秒）」（0=不限）：满载的 key 自动跳过，全部满载时返回 429。</p>
+    <p class="modal-msg">多 key 按供应商配置的「负载策略」（轮询 / 最少并发 / 会话粘性）分流；失败 key 自动冷却摘除，恢复后自动回归。每把 key 可设「权重」「优先级」「最大并发」与「时间窗限流（次数/秒）」（0=不限）：满载的 key 自动跳过，全部满载时返回 429。</p>
     <div class="row" style="margin-bottom:10px">
       <input id="newKeyVal" class="input input-sm" placeholder="sk-..." style="flex:2;min-width:180px">
       <input id="newKeyNote" class="input input-sm" placeholder="备注（可选）" style="flex:1;min-width:120px">
@@ -1140,31 +1176,114 @@ async function loadProviders(){
     </td></tr>`).join('')
     ||'<tr><td colspan="6"><div class="empty">还没有供应商，点右上角「新增供应商」</div></td></tr>';
 }
+// 解析「Header: 值」文本为请求头对象；忽略空行/无冒号行，名称去空白。
+function parseHeaders(txt){
+  const out={};
+  for(const line of (txt||'').split('\n')){
+    const i=line.indexOf(':');
+    if(i<1)continue;
+    const k=line.slice(0,i).trim(), v=line.slice(i+1).trim();
+    if(k&&v&&!/\s/.test(k))out[k]=v;
+  }
+  return out;
+}
+// 供应商弹窗内的密钥明细草稿（新建/编辑共用，保存时随供应商一起提交）
+let PROVKEYDRAFT=[];
+function renderProvKeys(){
+  const head=`<div class="mitem" style="color:var(--muted-fg);font-size:11px;padding-bottom:2px">
+    <span style="width:18px;text-align:center">启</span>
+    <span class="nm" style="color:var(--muted-fg)">密钥</span>
+    <span class="caps" style="margin-left:auto;display:flex;gap:6px;align-items:center;text-align:center">
+      <span style="width:110px">备注</span>
+      <span style="width:56px">权重</span>
+      <span style="width:56px">优先级</span>
+      <span style="width:64px">最大并发</span>
+      <span style="width:56px">限流次数</span>
+      <span style="width:56px">窗口(秒)</span>
+      <span style="width:30px">删除</span>
+    </span>
+  </div>`;
+  document.getElementById('provKeyList').innerHTML=head+PROVKEYDRAFT.map((k,i)=>`
+    <div class="mitem">
+      <input type="checkbox" ${k.disabled?'':'checked'} title="启用" onchange="updProvKey(${i},'disabled',!this.checked)">
+      <span class="nm mono" title="${esc(k.key)}">${esc(k.key.length>16?k.key.slice(0,10)+'…'+k.key.slice(-4):k.key)}</span>
+      <span class="caps" style="margin-left:auto;display:flex;gap:6px;align-items:center">
+        <input class="input input-sm" style="width:110px" value="${esc(k.note||'')}" placeholder="备注" onchange="updProvKey(${i},'note',this.value)">
+        <input class="input input-sm" style="width:56px" type="number" min="1" value="${k.weight||1}" title="权重" onchange="updProvKey(${i},'weight',this.value)">
+        <input class="input input-sm" style="width:56px" type="number" value="${k.priority||0}" title="优先级：数字小者优先" onchange="updProvKey(${i},'priority',this.value)">
+        <input class="input input-sm" style="width:64px" type="number" min="0" value="${k.max_inflight||0}" title="最大并发（0=不限）" onchange="updProvKey(${i},'max_inflight',this.value)">
+        <input class="input input-sm" style="width:56px" type="number" min="0" value="${k.rate_limit||0}" title="时间窗内最多请求次数（0=不限）" onchange="updProvKey(${i},'rate_limit',this.value)">
+        <input class="input input-sm" style="width:56px" type="number" min="0" value="${k.rate_window_sec||0}" title="时间窗长度（秒）" onchange="updProvKey(${i},'rate_window_sec',this.value)">
+        <button class="btn btn-danger btn-sm btn-icon" title="移除" onclick="delProvKeyRow(${i})"><span class="ic">${ICONS.trash}</span></button>
+      </span>
+    </div>`).join('')||'<div style="padding:14px" class="muted-xs">还没有密钥，请在上方添加</div>';
+}
+function updProvKey(i,field,val){
+  const k=PROVKEYDRAFT[i];
+  if(!k)return;
+  if(field==='disabled'){k.disabled=!!val;return}
+  if(field==='note'){k.note=val;return}
+  const n=+val||0;
+  k[field]=field==='weight'?Math.max(1,n):field==='priority'?n:Math.max(0,n);
+}
+function addProvKeyRow(){
+  const v=document.getElementById('newProvKeyVal').value.trim();
+  if(!v){toast('请输入 API Key',true);return}
+  if(PROVKEYDRAFT.some(k=>k.key===v)){toast('该密钥已在列表中',true);return}
+  PROVKEYDRAFT.push({key:v,note:document.getElementById('newProvKeyNote').value.trim(),weight:1,priority:0,max_inflight:3,rate_limit:0,rate_window_sec:0,disabled:false});
+  document.getElementById('newProvKeyVal').value='';
+  document.getElementById('newProvKeyNote').value='';
+  renderProvKeys();
+}
+function delProvKeyRow(i){
+  PROVKEYDRAFT.splice(i,1);
+  renderProvKeys();
+}
+function collectProvKeys(){
+  const out=[],seen=new Set();
+  for(const k of PROVKEYDRAFT){
+    const key=(k.key||'').trim();
+    if(!key||seen.has(key))continue;
+    seen.add(key);
+    out.push({key,note:(k.note||'').trim(),weight:Math.max(1,+k.weight||1),priority:+k.priority||0,
+      max_inflight:Math.max(0,+k.max_inflight||0),rate_limit:Math.max(0,+k.rate_limit||0),
+      rate_window_sec:Math.max(0,+k.rate_window_sec||0),disabled:!!k.disabled});
+  }
+  return out;
+}
 function openProviderModal(id){
   const p=PROVS.find(x=>x.id===id)||{};
   document.getElementById('mProviderTitle').textContent=id?'编辑供应商':'新增供应商';
   document.getElementById('fProvName').value=p.name||'';
   document.getElementById('fProvURL').value=p.base_url||'';
   document.getElementById('fProvProxy').value=p.proxy||'';
+  const mh=p.models_headers||{};
+  document.getElementById('fProvModelsHeaders').value=Object.keys(mh).map(k=>k+': '+mh[k]).join('\n');
   document.getElementById('fProvFirstByte').value=p.first_byte_timeout_sec||'';
   document.getElementById('fProvStall').value=p.stall_timeout_sec||'';
   document.getElementById('fProvRetries').value=p.timeout_retries||'';
+  document.getElementById('fProvKeyStrategy').value=p.key_strategy||'round-robin';
+  document.getElementById('fProvKeySticky').value=p.key_sticky_limit||0;
+  document.getElementById('fProvKeyRetry').value=p.key_max_retry||5;
   const keys=(p.keys&&p.keys.length)?p.keys:(p.api_key?[{key:p.api_key}]:[]);
-  document.getElementById('fProvKeys').value=keys.map(k=>k.key).join('\n');
+  PROVKEYDRAFT=keys.map(k=>({key:k.key,note:k.note||'',weight:k.weight||1,priority:k.priority||0,max_inflight:k.max_inflight||0,rate_limit:k.rate_limit||0,rate_window_sec:k.rate_window_sec||0,disabled:!!k.disabled}));
+  document.getElementById('newProvKeyVal').value='';
+  document.getElementById('newProvKeyNote').value='';
+  renderProvKeys();
   document.getElementById('fProvNote').value=p.note||'';
   document.getElementById('mProvider').dataset.id=id||'';
   openModal('mProvider');
 }
 async function saveProvider(){
   const id=document.getElementById('mProvider').dataset.id;
-  const lines=document.getElementById('fProvKeys').value.split('\n').map(s=>s.trim()).filter(Boolean);
-  if(!lines.length){toast('至少需要一把 API Key',true);return}
-  const old=PROVS.find(x=>x.id===id);
-  const keys=lines.map(k=>{
-    const prev=old&&(old.keys||[]).find(x=>x.key===k);
-    return prev?{key:k,note:prev.note,weight:prev.weight,priority:prev.priority,disabled:prev.disabled}:{key:k,weight:1};
-  });
-  const body={name:document.getElementById('fProvName').value.trim(),base_url:document.getElementById('fProvURL').value.trim(),proxy:document.getElementById('fProvProxy').value.trim(),first_byte_timeout_sec:+document.getElementById('fProvFirstByte').value||0,stall_timeout_sec:+document.getElementById('fProvStall').value||0,timeout_retries:(document.getElementById('fProvRetries').value===''?0:+document.getElementById('fProvRetries').value),keys,note:document.getElementById('fProvNote').value.trim(),kind:'openai-compat',enabled:true};
+  // 输入框里还没点「添加」的 key 一并收下，避免误丢
+  const pend=document.getElementById('newProvKeyVal').value.trim();
+  if(pend&&!PROVKEYDRAFT.some(k=>k.key===pend)){
+    PROVKEYDRAFT.push({key:pend,note:document.getElementById('newProvKeyNote').value.trim(),weight:1,priority:0,max_inflight:3,rate_limit:0,rate_window_sec:0,disabled:false});
+  }
+  const keys=collectProvKeys();
+  if(!keys.length){toast('至少需要一把 API Key',true);return}
+  const body={name:document.getElementById('fProvName').value.trim(),base_url:document.getElementById('fProvURL').value.trim(),proxy:document.getElementById('fProvProxy').value.trim(),first_byte_timeout_sec:+document.getElementById('fProvFirstByte').value||0,stall_timeout_sec:+document.getElementById('fProvStall').value||0,timeout_retries:(document.getElementById('fProvRetries').value===''?0:+document.getElementById('fProvRetries').value),key_strategy:document.getElementById('fProvKeyStrategy').value,key_sticky_limit:Math.max(0,+document.getElementById('fProvKeySticky').value||0),key_max_retry:Math.min(20,Math.max(1,+document.getElementById('fProvKeyRetry').value||5)),models_headers:parseHeaders(document.getElementById('fProvModelsHeaders').value),keys,note:document.getElementById('fProvNote').value.trim(),kind:'openai-compat',enabled:true};
   if(!body.name||!body.base_url){toast('名称与 Base URL 必填',true);return}
   try{
     if(id){await api('/admin/api/providers/'+id,{method:'PUT',body:JSON.stringify(body)})}
@@ -1278,6 +1397,7 @@ async function renderKeys(){
     <span class="caps" style="margin-left:auto;display:flex;gap:6px;align-items:center;text-align:center">
       <span style="width:110px">备注</span>
       <span style="width:56px">权重</span>
+      <span style="width:56px">优先级</span>
       <span style="width:64px">最大并发</span>
       <span style="width:56px">限流次数</span>
       <span style="width:56px">窗口(秒)</span>
@@ -1293,6 +1413,7 @@ async function renderKeys(){
       <span class="caps" style="margin-left:auto;display:flex;gap:6px;align-items:center">
         <input class="input input-sm" style="width:110px" value="${esc(k.note||'')}" placeholder="备注" onchange="updKey('${esc(k.key)}',{note:this.value})">
         <input class="input input-sm" style="width:56px" type="number" min="1" value="${k.weight||1}" title="权重" onchange="updKey('${esc(k.key)}',{weight:+this.value||1})">
+        <input class="input input-sm" style="width:56px" type="number" value="${k.priority||0}" title="优先级：数字小者优先，分组故障转移（同组内才按策略分流）" onchange="updKey('${esc(k.key)}',{priority:+this.value||0})">
         <input class="input input-sm" style="width:64px" type="number" min="0" value="${k.max_inflight||0}" title="最大并发（0=不限）：同时处理的上限，满载自动跳下一把 key" onchange="updKey('${esc(k.key)}',{max_inflight:Math.max(0,+this.value||0)})">
         <input class="input input-sm" style="width:56px" type="number" min="0" value="${k.rate_limit||0}" title="时间窗内最多请求次数（0=不限）" onchange="updKey('${esc(k.key)}',{rate_limit:Math.max(0,+this.value||0)})">
         <input class="input input-sm" style="width:56px" type="number" min="0" value="${k.rate_window_sec||0}" title="时间窗长度（秒），与左边的次数配合" onchange="updKey('${esc(k.key)}',{rate_window_sec:Math.max(0,+this.value||0)})">
@@ -1315,6 +1436,7 @@ async function updKey(key,patch){
     const cur=list.find(x=>x.key===key)||{};
     const body=Object.assign({},cur,patch);
     await api('/admin/api/providers/'+CUR_PROV+'/keys/'+encodeURIComponent(key),{method:'PUT',body:JSON.stringify(body)});
+    await loadProviders(); // 同步缓存，否则编辑供应商时明细拿到旧数据，保存会把刚改的参数覆盖回去
   }catch(e){toast(e.message,true)}
 }
 function delProviderKey(key){

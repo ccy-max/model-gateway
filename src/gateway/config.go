@@ -85,6 +85,13 @@ type Provider struct {
 	FirstByteTimeoutSec int `json:"first_byte_timeout_sec,omitempty"` // 首字节超时（秒），超时自动重试
 	StallTimeoutSec     int `json:"stall_timeout_sec,omitempty"`      // 流中停滞超时（秒），只中止不重试
 	TimeoutRetries      int `json:"timeout_retries,omitempty"`        // 同 key 超时重试次数；0=跟随全局，-1=不重试
+	// 密钥池负载策略：round-robin（默认加权轮询）| least-inflight（最少并发）| sticky（会话粘性）
+	KeyStrategy    string `json:"key_strategy,omitempty"`
+	KeyStickyLimit int    `json:"key_sticky_limit,omitempty"` // 仅 sticky：同会话连续命中同一 key 的次数上限，0=不限
+	KeyMaxRetry    int    `json:"key_max_retry,omitempty"`    // 一次请求最多尝试几把 key，0=默认 5
+	// ModelsHeaders 拉取模型目录 GET /models 时附加的自定义请求头（每行 Header: value 由面板解析）。
+	// 某些上游 /models 需要额外鉴权头（如 X-Api-Key）；也允许覆盖默认的 Authorization。
+	ModelsHeaders map[string]string `json:"models_headers,omitempty"`
 }
 
 // EnabledKeys 返回启用的非空密钥（旧单 Key 字段已由 Normalize 并入）。
@@ -276,6 +283,20 @@ func (c *Config) Normalize() {
 			if p.Keys[j].Weight <= 0 {
 				p.Keys[j].Weight = 1
 			}
+		}
+		switch p.KeyStrategy {
+		case "round-robin", "least-inflight", "sticky":
+		default:
+			p.KeyStrategy = "round-robin"
+		}
+		if p.KeyStickyLimit < 0 {
+			p.KeyStickyLimit = 0
+		}
+		if p.KeyMaxRetry <= 0 {
+			p.KeyMaxRetry = 5
+		}
+		if p.KeyMaxRetry > 20 {
+			p.KeyMaxRetry = 20
 		}
 	}
 }

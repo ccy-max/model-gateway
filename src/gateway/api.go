@@ -391,7 +391,8 @@ type attemptResult struct {
 }
 
 // tryMember 对单个成员发起调用：先在供应商密钥池内做第二轮负载均衡
-// （按权重轮询 + 失败冷却），key 级失败(401/402/403/408/429/5xx/网络/超时)自动轮换下一把；
+// （按供应商配置的负载策略：加权轮询 / 最少并发 / 会话粘性 + 失败冷却），
+// key 级失败(401/402/403/408/429/5xx/网络/超时)自动轮换下一把；
 // 全部 key 失败才把该成员判为失败（handled=false，交回成员级故障转移）。
 // 超时策略：首字超时/网络错误按配置在同 key 上重试，重试用尽再换 key、换供应商。
 // 非 key 级 4xx（如 400/404 请求本身有误）直接写回客户端，不再轮换。
@@ -439,9 +440,20 @@ func (s *Server) tryMember(r *http.Request, w http.ResponseWriter, prov Provider
 		s.recordAttempt(prov, pm.Name, pmod.Model, keyNote, "", wantStream, 0, 0, 0, 0, 0, true, "限流：全部密钥并发已满", "", reqID, false)
 		return attemptResult{handled: false, saturated: true, errMsg: prov.Name + ": 全部密钥并发已满"}
 	}
-	order := s.router.Pick(cands, "round-robin", "", 0)
-	maxKeyTries := len(order)
-	if maxKeyTries > 5 {
+	// 密钥池负载策略（每个供应商独立配置）：round-robin / least-inflight / sticky
+	keyStrategy := prov.KeyStrategy
+	if keyStrategy == "" {
+		keyStrategy = "round-robin"
+	}
+	var keyStickyKey string
+	if keyStrategy == "sticky" {
+		if sk := stickyKeyFromRequest(r, payload); sk != "" {
+			keyStickyKey = "key|" + sk // 前缀隔离，避免与平台模型成员的粘性记录互相覆盖
+		}
+	}
+	order := s.router.Pick(cands, keyStrategy, keyStickyKey, prov.KeyStickyLimit)
+	maxKeyTries := prov.KeyMaxRetry
+	if maxKeyTries <= 0 {
 		maxKeyTries = 5
 	}
 
@@ -483,6 +495,9 @@ func (s *Server) tryMember(r *http.Request, w http.ResponseWriter, prov Provider
 		}
 		s.router.Inflight(cd.Key, -1)
 		if res.handled {
+			if res.status == http.StatusOK && keyStickyKey != "" && keyStrategy == "sticky" {
+				s.router.RecordSticky(keyStickyKey, cd.Key)
+			}
 			return res
 		}
 		lastErr = res.errMsg
