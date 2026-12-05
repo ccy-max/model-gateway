@@ -16,7 +16,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	urlpkg "net/url"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,20 @@ const (
 	maxBodyBytes  = 32 << 20 // 与上游补丁一致的安全水位
 	sessionCookie = "gw_session"
 	sessionTTL    = 7 * 24 * time.Hour
+)
+
+const (
+	// 上游/管理端各类超时与上限，集中定义便于统一调整。
+	remoteModelsTimeout   = 30 * time.Second // 「获取模型列表」整体超时
+	modelsClientTimeout   = 20 * time.Second // 单次 GET /models 客户端超时
+	modelsRespLimit       = 8 << 20          // /models 响应最大读取
+	adminBodyLimit        = 1 << 20          // 管理接口请求体上限
+	errBodyLimit          = 1 << 20          // 上游错误响应最大读取
+	healthProbeTimeout    = 3 * time.Second  // deep health 单供应商探测超时
+	healthCacheTTL        = 30 * time.Second // deep health 结果缓存
+	defaultLogPageSize    = 50               // 日志页默认每页条数
+	maxLogPageSize        = 200              // 日志页单页上限
+	maxExportRows         = 200000           // CSV 导出最多行数
 )
 
 // Server 网关 HTTP 服务。
@@ -47,6 +63,12 @@ type Server struct {
 
 	loginMu   sync.Mutex
 	loginFail map[string]*loginFails // 按 IP 的登录失败计数（防爆破）
+
+	startedAt time.Time // 进程启动时间（/health uptime 用）
+
+	healthMu      sync.Mutex
+	healthCache   map[string]any // deep 探测结果缓存
+	healthCacheAt time.Time
 }
 
 // loginFails 登录失败节流状态。
@@ -65,6 +87,7 @@ func NewServer(store *Store, version string) *Server {
 		ups:       map[string]*upstream{},
 		metrics:   NewMetrics(),
 		loginFail: map[string]*loginFails{},
+		startedAt: time.Now(),
 	}
 	dataDir := filepath.Dir(store.Path())
 	db, err := OpenDB(dataDir)
@@ -92,6 +115,16 @@ func NewServer(store *Store, version string) *Server {
 			db.Cleanup(retention(), 90)
 		}
 	}()
+	// 会话粘性/冷却状态清理：每 10 分钟回收超 1 小时未命中的 sticky 与已到期状态
+	go func() {
+		for range time.Tick(10 * time.Minute) {
+			s.router.PruneOlderThan(time.Hour)
+		}
+	}()
+	// 初始把设置里的 sticky 上限应用到选路器
+	var stickyMax int
+	store.View(func(c *Config) { stickyMax = c.Settings.StickyMaxEntries })
+	s.router.SetStickyMax(stickyMax)
 	return s
 }
 
@@ -230,6 +263,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 // 供 /v1/chat/completions 与管理端「模型测试」共用（测试经 httptest.Recorder 承接响应）。
 func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, payload map[string]any, key APIKey) {
 	modelName, _ := payload["model"].(string)
+	chatStart := time.Now()
 	var pm PlatformModel
 	found := false
 	s.store.View(func(c *Config) { pm, found = c.ResolvePlatform(modelName) })
@@ -249,8 +283,134 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, payload ma
 	}
 	stickyKey := stickyKeyFromRequest(r, payload)
 	reqID := newReqID() // 业务请求 ID：同一次客户端请求内的所有尝试共享，用于按「业务请求」统计
+	logInfo("[chat] 请求开始", "req_id", reqID, "model", modelName, "stream", wantStream, "key_note", key.Note)
 
-	// 构建候选（成员→供应商模型→供应商 全链路启用才可用）
+	cands, skipReason := s.buildCandidates(pm)
+	if len(cands) == 0 {
+		switch skipReason {
+		case "exhausted":
+			writeErr(w, http.StatusPaymentRequired, "provider_exhausted", "供应商额度耗尽，已暂停调用")
+		case "breaker":
+			writeErr(w, http.StatusServiceUnavailable, "provider_breaker_open", "供应商连续失败，熔断中，请稍后重试")
+		default:
+			writeErr(w, http.StatusServiceUnavailable, "no_available_member", "平台模型没有可用成员")
+		}
+		return
+	}
+
+	var settings Settings
+	s.store.View(func(c *Config) { settings = c.Settings })
+
+	// 调试模式：记录客户端原始请求体（供日志 debug 字段使用）
+	debugReq := ""
+	if settings.DebugPayloads {
+		if b, err := json.Marshal(payload); err == nil {
+			debugReq = truncate(string(b), debugCap)
+		}
+	}
+
+	order, maxRetry := s.pickAttemptOrder(cands, pm, stickyKey)
+	if err := s.runAttempts(w, r, pm, payload, wantStream, key, settings, debugReq, reqID,
+		modelName, stickyKey, chatStart, order, maxRetry); err != nil {
+		// 已写响应或已处理，具体信息在 runAttempts 内记录
+		return
+	}
+}
+
+// pickAttemptOrder 按平台模型策略给出候选尝试顺序与最大尝试次数。
+func (s *Server) pickAttemptOrder(cands []attemptInfo, pm PlatformModel, stickyKey string) ([]Candidate, int) {
+	candSlice := make([]Candidate, len(cands))
+	for i, a := range cands {
+		candSlice[i] = a.cand
+	}
+	order := s.router.Pick(candSlice, pm.Strategy, stickyKey, pm.StickyLimit)
+	maxRetry := pm.MaxRetry
+	if maxRetry <= 0 {
+		maxRetry = 3
+	}
+	if maxRetry > len(order) {
+		maxRetry = len(order)
+	}
+	return order, maxRetry
+}
+
+// runAttempts 按顺序尝试各成员，负责成功记录、粘性更新、失败收尾与响应写出。
+// 返回的 error 仅用于表示「已写响应无需再处理」，调用方直接 return 即可。
+func (s *Server) runAttempts(w http.ResponseWriter, r *http.Request, pm PlatformModel,
+	payload map[string]any, wantStream bool, key APIKey, settings Settings, debugReq, reqID,
+	modelName, stickyKey string, chatStart time.Time, order []Candidate, maxRetry int) error {
+
+	attemptByKey := map[string]attemptInfo{}
+	s.store.View(func(c *Config) {
+		provByID := map[string]Provider{}
+		for _, p := range c.Providers {
+			provByID[p.ID] = p
+		}
+		pmodByID := map[string]ProviderModel{}
+		for _, m := range c.ProviderModels {
+			pmodByID[m.ID] = m
+		}
+		for _, mem := range pm.Members {
+			pmod, ok1 := pmodByID[mem.ProviderModelID]
+			if !ok1 {
+				continue
+			}
+			prov, ok2 := provByID[pmod.ProviderID]
+			if !ok2 {
+				continue
+			}
+			k := pm.ID + "|" + pmod.ID
+			attemptByKey[k] = attemptInfo{prov: prov, pmod: pmod}
+		}
+	})
+
+	tried := 0
+	lastErr := "无可用成员"
+	allSaturated := true
+	for _, cd := range order {
+		if tried >= maxRetry {
+			break
+		}
+		a, ok := attemptByKey[cd.Key]
+		if !ok {
+			continue
+		}
+		tried++
+		res := s.tryMember(r, w, a.prov, a.pmod, pm, payload, wantStream, key.Note, settings, debugReq, reqID)
+		if res.handled {
+			if res.status == http.StatusOK {
+				if stickyKey != "" && pm.Strategy == "sticky" {
+					s.router.RecordSticky(stickyKey, cd.Key)
+				}
+				logInfo("[chat] 完成", "req_id", reqID, "model", modelName, "status", res.status,
+					"duration_ms", time.Since(chatStart).Milliseconds(), "attempts", tried)
+				return nil
+			}
+			s.db.FinalizeAttempt(reqID)
+			logWarn("[chat] 失败（不可转移）", "req_id", reqID, "model", modelName, "status", res.status,
+				"duration_ms", time.Since(chatStart).Milliseconds(), "err", res.errMsg)
+			return nil
+		}
+		if !res.saturated {
+			allSaturated = false
+		}
+		lastErr = res.errMsg
+	}
+	if allSaturated && tried > 0 {
+		s.db.FinalizeAttempt(reqID)
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "所有密钥并发/限流已满，请稍后重试")
+		return nil
+	}
+	s.db.FinalizeAttempt(reqID)
+	logWarn("[chat] 全部成员失败", "req_id", reqID, "model", modelName, "attempts", tried,
+		"duration_ms", time.Since(chatStart).Milliseconds(), "err", lastErr)
+	writeErr(w, http.StatusBadGateway, "all_members_failed", fmt.Sprintf("尝试 %d 个成员均失败: %s", tried, lastErr))
+	return nil
+}
+
+// buildCandidates 构建平台模型成员的可用候选，并按供应商级状态过滤
+// （402 额度耗尽、连续失败熔断）。返回过滤后的候选与全部被跳过的原因。
+func (s *Server) buildCandidates(pm PlatformModel) ([]attemptInfo, string) {
 	var cands []attemptInfo
 	s.store.View(func(c *Config) {
 		provByID := make(map[string]Provider, len(c.Providers))
@@ -285,10 +445,8 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, payload ma
 		}
 	})
 	if len(cands) == 0 {
-		writeErr(w, http.StatusServiceUnavailable, "no_available_member", "平台模型没有可用成员")
-		return
+		return nil, "no_member"
 	}
-	// 供应商级过滤：额度耗尽（402）与连续失败熔断的供应商整体跳过
 	var usable []attemptInfo
 	skippedExhausted, skippedBreaker := 0, 0
 	for _, a := range cands {
@@ -305,79 +463,13 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, payload ma
 	if len(usable) == 0 {
 		switch {
 		case skippedExhausted > 0:
-			writeErr(w, http.StatusPaymentRequired, "provider_exhausted", fmt.Sprintf("供应商额度耗尽，已暂停调用（%d 个供应商）", skippedExhausted))
+			return nil, "exhausted"
 		case skippedBreaker > 0:
-			writeErr(w, http.StatusServiceUnavailable, "provider_breaker_open", fmt.Sprintf("供应商连续失败，熔断中（%d 个供应商），请稍后重试", skippedBreaker))
-		default:
-			writeErr(w, http.StatusServiceUnavailable, "no_available_member", "平台模型没有可用成员")
+			return nil, "breaker"
 		}
-		return
+		return nil, "no_member"
 	}
-	cands = usable
-
-	var settings Settings
-	s.store.View(func(c *Config) { settings = c.Settings })
-
-	// 调试模式：记录客户端原始请求体（供日志 debug 字段使用）
-	debugReq := ""
-	if settings.DebugPayloads {
-		if b, err := json.Marshal(payload); err == nil {
-			debugReq = truncate(string(b), debugCap)
-		}
-	}
-
-	candSlice := make([]Candidate, len(cands))
-	attemptByKey := make(map[string]attemptInfo, len(cands))
-	for i, a := range cands {
-		candSlice[i] = a.cand
-		attemptByKey[a.cand.Key] = a
-	}
-	order := s.router.Pick(candSlice, pm.Strategy, stickyKey, pm.StickyLimit)
-	maxRetry := pm.MaxRetry
-	if maxRetry <= 0 {
-		maxRetry = 3
-	}
-	if maxRetry > len(order) {
-		maxRetry = len(order)
-	}
-
-	tried := 0
-	lastErr := "无可用成员"
-	allSaturated := true
-	for _, cd := range order {
-		if tried >= maxRetry {
-			break
-		}
-		a, ok := attemptByKey[cd.Key]
-		if !ok {
-			continue
-		}
-		tried++
-		res := s.tryMember(r, w, a.prov, a.pmod, pm, payload, wantStream, key.Note, settings, debugReq, reqID)
-		if res.handled {
-			if res.status == http.StatusOK {
-				if stickyKey != "" && pm.Strategy == "sticky" {
-					s.router.RecordSticky(stickyKey, cd.Key)
-				}
-				return
-			}
-			// 不可转移的 4xx：本次业务请求以失败收尾
-			s.db.FinalizeAttempt(reqID)
-			return
-		}
-		if !res.saturated {
-			allSaturated = false
-		}
-		lastErr = res.errMsg
-	}
-	if allSaturated && tried > 0 {
-		// 所有成员的密钥并发/限流都已满：按约定返回 429，由客户端稍后重试
-		s.db.FinalizeAttempt(reqID)
-		writeErr(w, http.StatusTooManyRequests, "rate_limited", "所有密钥并发/限流已满，请稍后重试")
-		return
-	}
-	s.db.FinalizeAttempt(reqID)
-	writeErr(w, http.StatusBadGateway, "all_members_failed", fmt.Sprintf("尝试 %d 个成员均失败: %s", tried, lastErr))
+	return usable, ""
 }
 
 // attemptResult 单次成员尝试结果。
@@ -524,6 +616,7 @@ type keyCall struct {
 	clientReq  string
 	reqID      string
 	firstByteSec, stallSec int
+	httpStatus int // 上游返回的 HTTP 状态码（0=未收到响应），由 attemptOnce 填充供日志使用
 }
 
 // attemptOnce 用一把 key 发起一次上游调用并处理响应。
@@ -552,107 +645,102 @@ func (s *Server) attemptOnce(c *keyCall) (attemptResult, bool) {
 	resp, err := c.up.Chat(ctx, c.pmod.Model, c.payload, c.wantStream, c.pk.Key, &upReqBody)
 	if err == nil {
 		resp.Body = &activityBody{rc: resp.Body, last: &lastAct, got: &gotData}
+		c.httpStatus = resp.StatusCode // 供日志记录真实上游状态码
 	}
 	latency := time.Since(start).Milliseconds()
 
 	if err != nil {
-		// 没拿到响应：网络错误 / 首字超时 / 客户端取消
-		msg := err.Error()
-		if lbl := timeoutLabel(timeoutKind, c.firstByteSec, c.stallSec); lbl != "" {
-			msg = lbl
-		}
-		if timeoutKind == 0 && clientGone(c.r, err) {
-			// 客户端自己断开：不是上游的锅，不冷却密钥/供应商，也不计入错误率
-			dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, 0, nil)
-			s.recordAttemptStatus(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, statusCanceled, cancelMsg(false, err), dbg, c.reqID, false)
-			return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %s", c.prov.Name, c.keyMask, cancelMsg(false, err))}, false
-		}
-		s.router.MarkFailure(c.candKey, c.settings.CooldownBaseSec, c.settings.CooldownMaxSec)
-		s.router.MarkProviderFailure(c.prov.ID, 3, 60)
-		dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, 0, nil)
-		s.recordAttempt(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, true, msg, dbg, c.reqID, false)
-		if sw != nil && sw.Committed() {
-			// 已发过心跳（客户端已收到 200）：只能把错误写进流里，无法再重试
-			sw.ErrorEvent(msg)
-			return attemptResult{handled: true, status: http.StatusOK, errMsg: msg}, false
-		}
-		return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %s", c.prov.Name, c.keyMask, msg)}, true
+		a, retryable := s.handleNoResponse(c, err, upReqBody, latency, sw, timeoutKind)
+		return a, retryable
 	}
 
 	if resp.StatusCode == http.StatusOK {
-		var prompt, compl, cached, ttft int64
-		var respHead []byte
-		committed := true
-		if c.wantStream {
-			var buf *limitedBuffer
-			if c.settings.DebugPayloads {
-				buf = &limitedBuffer{max: debugCap}
-				resp.Body = newTeeBody(resp.Body, buf)
-			}
-			var serr error
-			prompt, compl, cached, ttft, committed, serr = s.streamWith(sw, resp, start)
-			if buf != nil {
-				respHead = buf.b
-			}
-			if serr != nil {
-				msg := serr.Error()
-				if lbl := timeoutLabel(timeoutKind, c.firstByteSec, c.stallSec); lbl != "" {
-					msg = lbl
-				}
-				dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, resp.StatusCode, respHead)
-				if dbg == "" {
-					dbg = buildFailureDiagnostic(resp.StatusCode, respHead, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask)
-				}
-				if timeoutKind == 0 && clientGone(c.r, serr) {
-					resp.Body.Close()
-					s.recordAttemptStatus(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), ttft, prompt, compl, cached, statusCanceled, cancelMsg(committed, serr), dbg, c.reqID, false)
-					return attemptResult{handled: committed, status: http.StatusOK, errMsg: cancelMsg(committed, serr)}, false
-				}
-				s.recordAttempt(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), 0, 0, 0, 0, true, msg, dbg, c.reqID, false)
-				if committed {
-					// 已经向客户端输出过内容：只能中止，不能重试/转移
-					resp.Body.Close()
-					return attemptResult{handled: true, status: http.StatusOK, errMsg: msg}, false
-				}
-				s.router.MarkFailure(c.candKey, c.settings.CooldownBaseSec, c.settings.CooldownMaxSec)
-				s.router.MarkProviderFailure(c.prov.ID, 3, 60)
-				return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %s", c.prov.Name, c.keyMask, msg)}, true
-			}
-		} else {
-			if c.settings.DebugPayloads {
-				raw, rerr := io.ReadAll(resp.Body)
-				if rerr == nil {
-					respHead = raw
-					resp.Body = io.NopCloser(bytes.NewReader(raw))
-				}
-			}
-			var err2 error
-			prompt, compl, cached, err2 = s.jsonToClient(c.w, resp)
-			if err2 != nil {
-				msg := err2.Error()
-				if lbl := timeoutLabel(timeoutKind, c.firstByteSec, c.stallSec); lbl != "" {
-					msg = lbl
-				}
-				resp.Body.Close()
-				dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, resp.StatusCode, respHead)
-				if dbg == "" {
-					dbg = buildFailureDiagnostic(resp.StatusCode, respHead, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask)
-				}
-				s.recordAttempt(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), 0, 0, 0, 0, true, msg, dbg, c.reqID, false)
-				s.router.MarkFailure(c.candKey, c.settings.CooldownBaseSec, c.settings.CooldownMaxSec)
-				s.router.MarkProviderFailure(c.prov.ID, 3, 60)
-				return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %s", c.prov.Name, c.keyMask, msg)}, true
-			}
-		}
-		s.router.MarkSuccess(c.candKey)
-		s.router.MarkProviderSuccess(c.prov.ID)
-		dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, resp.StatusCode, respHead)
-		// 成功即本次业务请求的终态，final 恒为 true（与是否为最后一个成员无关）
-		s.recordAttempt(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), ttft, prompt, compl, cached, false, "", dbg, c.reqID, true)
-		return attemptResult{handled: true, status: http.StatusOK, prompt: prompt, compl: compl}, false
+		a, retryable := s.handleSuccessResponse(c, resp, sw, start, upReqBody, timeoutKind)
+		return a, retryable
 	}
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return s.handleUpstreamError(c, resp, upReqBody, latency), false
+}
+
+// handleSuccessResponse 处理上游 2xx：流式转发/非流式回写、token 统计、
+// 客户端断开判定与失败冷却。返回尝试结果与是否可重试。
+func (s *Server) handleSuccessResponse(c *keyCall, resp *http.Response, sw *sseWriter,
+	start time.Time, upReqBody []byte, timeoutKind int32) (attemptResult, bool) {
+
+	var prompt, compl, cached, ttft int64
+	var respHead []byte
+	committed := true
+	if c.wantStream {
+		var buf *limitedBuffer
+		if c.settings.DebugPayloads {
+			buf = &limitedBuffer{max: debugCap}
+			resp.Body = newTeeBody(resp.Body, buf)
+		}
+		var serr error
+		prompt, compl, cached, ttft, committed, serr = s.streamWith(sw, resp, start)
+		if buf != nil {
+			respHead = buf.b
+		}
+		if serr != nil {
+			msg := serr.Error()
+			if lbl := timeoutLabel(timeoutKind, c.firstByteSec, c.stallSec); lbl != "" {
+				msg = lbl
+			}
+			dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, resp.StatusCode, respHead)
+			if dbg == "" {
+				dbg = buildFailureDiagnostic(resp.StatusCode, respHead, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask)
+			}
+			if timeoutKind == 0 && clientGone(c.r, serr) {
+				resp.Body.Close()
+				s.recordAttemptStatus(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), ttft, prompt, compl, cached, statusCanceled, cancelMsg(committed, serr), dbg, c.reqID, false)
+				return attemptResult{handled: committed, status: http.StatusOK, errMsg: cancelMsg(committed, serr)}, false
+			}
+			s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), 0, 0, 0, 0, true, msg, dbg, c.reqID, false, resp.StatusCode)
+			if committed {
+				resp.Body.Close()
+				return attemptResult{handled: true, status: http.StatusOK, errMsg: msg}, false
+			}
+			s.router.MarkFailure(c.candKey, c.settings.CooldownBaseSec, c.settings.CooldownMaxSec)
+			s.router.MarkProviderFailure(c.prov.ID, 3, 60)
+			return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %s", c.prov.Name, c.keyMask, msg)}, true
+		}
+	} else {
+		if c.settings.DebugPayloads {
+			raw, rerr := io.ReadAll(resp.Body)
+			if rerr == nil {
+				respHead = raw
+				resp.Body = io.NopCloser(bytes.NewReader(raw))
+			}
+		}
+		var err2 error
+		prompt, compl, cached, err2 = s.jsonToClient(c.w, resp)
+		if err2 != nil {
+			msg := err2.Error()
+			if lbl := timeoutLabel(timeoutKind, c.firstByteSec, c.stallSec); lbl != "" {
+				msg = lbl
+			}
+			resp.Body.Close()
+			dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, resp.StatusCode, respHead)
+			if dbg == "" {
+				dbg = buildFailureDiagnostic(resp.StatusCode, respHead, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask)
+			}
+			s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), 0, 0, 0, 0, true, msg, dbg, c.reqID, false, resp.StatusCode)
+			s.router.MarkFailure(c.candKey, c.settings.CooldownBaseSec, c.settings.CooldownMaxSec)
+			s.router.MarkProviderFailure(c.prov.ID, 3, 60)
+			return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %s", c.prov.Name, c.keyMask, msg)}, true
+		}
+	}
+	s.router.MarkSuccess(c.candKey)
+	s.router.MarkProviderSuccess(c.prov.ID)
+	dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, resp.StatusCode, respHead)
+	// 成功即本次业务请求的终态，final 恒为 true（与是否为最后一个成员无关）
+	s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), ttft, prompt, compl, cached, false, "", dbg, c.reqID, true, http.StatusOK)
+	return attemptResult{handled: true, status: http.StatusOK, prompt: prompt, compl: compl}, false
+}
+
+// handleUpstreamError 处理上游非 2xx：记录尝试、按状态码决定熔断/额度跳过与是否转移。
+func (s *Server) handleUpstreamError(c *keyCall, resp *http.Response, upReqBody []byte, latency int64) attemptResult {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, errBodyLimit))
 	resp.Body.Close()
 	msg := upstreamError(resp.StatusCode, body)
 	failoverable := resp.StatusCode >= 500 || resp.StatusCode == 429 ||
@@ -661,7 +749,7 @@ func (s *Server) attemptOnce(c *keyCall) (attemptResult, bool) {
 	if dbg == "" {
 		dbg = buildFailureDiagnostic(resp.StatusCode, body, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask)
 	}
-	s.recordAttempt(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, true, fmt.Sprintf("%d %s", resp.StatusCode, msg), dbg, c.reqID, false)
+	s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, true, fmt.Sprintf("%d %s", resp.StatusCode, msg), dbg, c.reqID, false, resp.StatusCode)
 	switch {
 	case resp.StatusCode == http.StatusPaymentRequired:
 		// 余额/额度耗尽（402）：整个供应商跳过一段时间，避免每次请求都白打一圈密钥
@@ -671,10 +759,36 @@ func (s *Server) attemptOnce(c *keyCall) (attemptResult, bool) {
 	}
 	if !failoverable {
 		writeUpstreamError(c.w, resp.StatusCode, msg)
-		return attemptResult{handled: true, status: resp.StatusCode, errMsg: msg}, false
+		return attemptResult{handled: true, status: resp.StatusCode, errMsg: msg}
 	}
 	s.router.MarkFailure(c.candKey, c.settings.CooldownBaseSec, c.settings.CooldownMaxSec)
-	return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %d %s", c.prov.Name, c.keyMask, resp.StatusCode, msg)}, false
+	return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %d %s", c.prov.Name, c.keyMask, resp.StatusCode, msg)}
+}
+
+// handleNoResponse 处理「没拿到上游响应」：网络错误 / 首字超时 / 客户端取消。
+func (s *Server) handleNoResponse(c *keyCall, err error, upReqBody []byte, latency int64,
+	sw *sseWriter, timeoutKind int32) (attemptResult, bool) {
+
+	msg := err.Error()
+	if lbl := timeoutLabel(timeoutKind, c.firstByteSec, c.stallSec); lbl != "" {
+		msg = lbl
+	}
+	if timeoutKind == 0 && clientGone(c.r, err) {
+		// 客户端自己断开：不是上游的锅，不冷却密钥/供应商，也不计入错误率
+		dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, 0, nil)
+		s.recordAttemptStatus(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, statusCanceled, cancelMsg(false, err), dbg, c.reqID, false)
+		return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %s", c.prov.Name, c.keyMask, cancelMsg(false, err))}, false
+	}
+	s.router.MarkFailure(c.candKey, c.settings.CooldownBaseSec, c.settings.CooldownMaxSec)
+	s.router.MarkProviderFailure(c.prov.ID, 3, 60)
+	dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, 0, nil)
+	s.recordAttempt(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, true, msg, dbg, c.reqID, false)
+	if sw != nil && sw.Committed() {
+		// 已发过心跳（客户端已收到 200）：只能把错误写进流里，无法再重试
+		sw.ErrorEvent(msg)
+		return attemptResult{handled: true, status: http.StatusOK, errMsg: msg}, false
+	}
+	return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %s", c.prov.Name, c.keyMask, msg)}, true
 }
 
 // resolveTimeout 取第一个非零值：0 表示继承下一级；负数表示关闭。
@@ -1055,7 +1169,7 @@ type modelTestReq struct {
 // 发一条小对话请求，返回是否可用、时延、tokens 与回复摘要；结果会照常计入请求日志与统计。
 func (s *Server) handleModelTest(w http.ResponseWriter, r *http.Request) {
 	var req modelTestReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, adminBodyLimit)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "请求体不是合法 JSON: "+err.Error())
 		return
 	}
@@ -1190,12 +1304,16 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleHealth 健康检查（免鉴权）。
+// handleHealth 健康检查。基础版只读内存与 `SELECT 1`（<10ms，不触上游）；
+// ?deep=1 额外探测启用供应商的 GET /models，结果缓存 30 秒避免被当探活工具打爆。
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	providers, platforms := 0, 0
+	var provs []Provider
 	s.store.View(func(c *Config) {
 		for _, p := range c.Providers {
 			if p.Enabled {
 				providers++
+				provs = append(provs, p)
 			}
 		}
 		for _, pm := range c.PlatformModels {
@@ -1204,10 +1322,71 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	})
-	writeJSON(w, http.StatusOK, map[string]any{
+
+	dbStatus, dbErr := "ok", ""
+	if err := s.db.Ping(); err != nil {
+		dbStatus, dbErr = "error", err.Error()
+	}
+
+	out := map[string]any{
 		"status": "ok", "time": time.Now().Format(time.RFC3339),
 		"providers": providers, "platform_models": platforms, "version": s.version,
-	})
+		"db":     dbStatus,
+		"uptime": int64(time.Since(s.startedAt).Seconds()),
+	}
+	if dbErr != "" {
+		out["db_error"] = dbErr
+	}
+
+	if r.URL.Query().Get("deep") == "1" {
+		out["deep"] = s.deepProbe(provs)
+	}
+
+	code := http.StatusOK
+	if dbStatus != "ok" {
+		code = http.StatusServiceUnavailable
+		out["status"] = "degraded"
+	}
+	writeJSON(w, code, out)
+}
+
+// deepProbe 探测启用供应商的 GET /models 可达性（带 3s 超时），结果缓存 30 秒。
+func (s *Server) deepProbe(provs []Provider) map[string]any {
+	s.healthMu.Lock()
+	if s.healthCache != nil && time.Since(s.healthCacheAt) < healthCacheTTL {
+		cached := s.healthCache
+		s.healthMu.Unlock()
+		return cached
+	}
+	s.healthMu.Unlock()
+
+	result := map[string]any{}
+	for _, p := range provs {
+		keys := p.EnabledKeys()
+		entry := map[string]any{"reachable": false}
+		if len(keys) == 0 {
+			entry["error"] = "无可用密钥"
+			result[p.Name] = entry
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), healthProbeTimeout)
+		start := time.Now()
+		_, err := s.getUpstream(p).Models(ctx, keys[0].Key)
+		cancel()
+		entry["latency_ms"] = time.Since(start).Milliseconds()
+		if err != nil {
+			entry["error"] = err.Error()
+		} else {
+			entry["reachable"] = true
+		}
+		result[p.Name] = entry
+	}
+
+	s.healthMu.Lock()
+	s.healthCache = result
+	s.healthCacheAt = time.Now()
+	s.healthMu.Unlock()
+	return result
 }
 
 // ---------- 统计与日志 ----------
@@ -1223,12 +1402,36 @@ func (s *Server) recordAttempt(prov Provider, platformName, upModel, keyNote, up
 	s.recordAttemptStatus(prov, platformName, upModel, keyNote, upKey, stream, latency, ttft, prompt, compl, cached, status, errMsg, debug, reqID, final)
 }
 
+// recordAttemptHTTP 与 recordAttempt 相同，但显式带上上游 HTTP 状态码（优先于解析推断）。
+func (s *Server) recordAttemptHTTP(prov Provider, platformName, upModel, keyNote, upKey string, stream bool, latency, ttft int64, prompt, compl, cached int64, isErr bool, errMsg, debug, reqID string, final bool, httpStatus int) {
+	status := 0
+	if isErr {
+		status = 1
+	}
+	rec := RequestLog{
+		Time: time.Now().Unix(), ReqID: reqID, Final: final, KeyNote: keyNote, Model: platformName,
+		Provider: prov.Name, ProviderID: prov.ID, UpModel: upModel, UpKey: upKey, Status: status,
+		HTTPStatus: httpStatus,
+		Latency: latency, TTFT: ttft, Stream: stream, PromptTok: prompt, ComplTok: compl, CachedTok: cached, Error: errMsg, Debug: debug,
+	}
+	if httpStatus == 0 {
+		rec.HTTPStatus = extractHTTPStatus(debug, errMsg, status)
+	}
+	s.db.InsertLog(rec)
+	if status == statusCanceled {
+		return
+	}
+	s.metrics.Observe(prov.Name, platformName, isErr, latency, ttft, prompt, compl, cached)
+	s.db.UpsertStat(time.Now().Format("2006-01-02"), prov.ID, platformName, isErr, prompt, compl, cached, latency, ttft, final)
+}
+
 // recordAttemptStatus 按显式状态落日志；status=2（客户端断开）只写明细，不进每日统计与指标，
 // 避免把「客户端自己不等了」算成上游故障。
 func (s *Server) recordAttemptStatus(prov Provider, platformName, upModel, keyNote, upKey string, stream bool, latency, ttft int64, prompt, compl, cached int64, status int, errMsg, debug, reqID string, final bool) {
 	rec := RequestLog{
 		Time: time.Now().Unix(), ReqID: reqID, Final: final, KeyNote: keyNote, Model: platformName,
 		Provider: prov.Name, ProviderID: prov.ID, UpModel: upModel, UpKey: upKey, Status: status,
+		HTTPStatus: extractHTTPStatus(debug, errMsg, status),
 		Latency: latency, TTFT: ttft, Stream: stream, PromptTok: prompt, ComplTok: compl, CachedTok: cached, Error: errMsg, Debug: debug,
 	}
 	s.db.InsertLog(rec)
@@ -1238,6 +1441,40 @@ func (s *Server) recordAttemptStatus(prov Provider, platformName, upModel, keyNo
 	isErr := status == 1
 	s.db.UpsertStat(time.Now().Format("2006-01-02"), prov.ID, platformName, isErr, prompt, compl, cached, latency, ttft, final)
 	s.metrics.Observe(prov.Name, platformName, isErr, latency, ttft, prompt, compl, cached)
+}
+
+// extractHTTPStatus 从调试报文或错误文案中提取上游 HTTP 状态码，供「结果」列直接展示。
+// 优先级：debug.upstream_response.status > debug.http_status > error 前三位数字。
+// 客户端中断（status=2）且无响应时返回 0（展示为「中断」）。
+func extractHTTPStatus(debug, errMsg string, status int) int {
+	if debug != "" {
+		var d struct {
+			HTTPStatus       int `json:"http_status"`
+			UpstreamResponse struct {
+				Status int `json:"status"`
+			} `json:"upstream_response"`
+		}
+		if json.Unmarshal([]byte(debug), &d) == nil {
+			if d.UpstreamResponse.Status > 0 {
+				return d.UpstreamResponse.Status
+			}
+			if d.HTTPStatus > 0 {
+				return d.HTTPStatus
+			}
+		}
+	}
+	// 错误文案形如 "400 Bad request." / "429 Too many requests."
+	if len(errMsg) >= 3 && errMsg[0] >= '1' && errMsg[0] <= '5' &&
+		errMsg[1] >= '0' && errMsg[1] <= '9' && errMsg[2] >= '0' && errMsg[2] <= '9' &&
+		(len(errMsg) == 3 || errMsg[3] == ' ') {
+		if n, err := strconv.Atoi(errMsg[:3]); err == nil {
+			return n
+		}
+	}
+	if status == 0 {
+		return http.StatusOK // 成功但无报文（调试关闭）→ 200
+	}
+	return 0
 }
 
 // newReqID 生成业务请求 ID（一次客户端请求内所有尝试共享）。
@@ -1588,7 +1825,7 @@ func (s *Server) handleRemoteModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "供应商不存在")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), remoteModelsTimeout)
 	defer cancel()
 	keys := prov.EnabledKeys()
 	if len(keys) == 0 {
@@ -1722,19 +1959,28 @@ func (s *Server) handleProviderKeys(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		type kv struct {
 			ProviderKey
-			CooldownLeft int `json:"cooldown_left"`
-			Inflight     int `json:"inflight"`
+			CooldownLeft int   `json:"cooldown_left"`
+			Inflight     int   `json:"inflight"`
+			Calls24h     int64 `json:"calls_24h"`
+			OK24h        int64 `json:"ok_24h"`
+			Err24h       int64 `json:"err_24h"`
 		}
 		out := []kv{}
 		snap := s.router.Snapshot()
+		since := time.Now().Add(-24 * time.Hour).Unix()
 		s.store.View(func(c *Config) {
 			p, ok := c.FindProvider(id)
 			if !ok {
 				return
 			}
+			byKey := s.db.LogCountsByUpKey(p.ID, since)
 			for _, k := range p.Keys {
 				st := snap[p.ID+"|k|"+k.Key]
-				out = append(out, kv{ProviderKey: k, CooldownLeft: st[2], Inflight: st[0]})
+				item := kv{ProviderKey: k, CooldownLeft: st[2], Inflight: st[0]}
+				if cnt, ok2 := byKey[MaskKey(k.Key)]; ok2 {
+					item.Calls24h, item.OK24h, item.Err24h = cnt[0], cnt[1], cnt[2]
+				}
+				out = append(out, item)
 			}
 		})
 		writeJSON(w, http.StatusOK, out)
@@ -2053,16 +2299,15 @@ func (s *Server) handleKeyByID(w http.ResponseWriter, r *http.Request) {
 //   - 缺省                  近 7 天
 //
 // 汇总数据来自 DailyStats（随配置落盘，保留 90 天）；请求日志来自 requests.jsonl 回放。
-func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+// urlValues 是 url.Values 的别名（便于测试构造）。
+type urlValues = urlpkg.Values
+
+// parseStatsRange 解析统计时间范围参数（缺省近 7 天，非法值回退默认，from>to 自动交换）。
+func parseStatsRange(q urlValues) (from, to string) {
 	today := time.Now().Format("2006-01-02")
-	q := r.URL.Query()
-	from, to := q.Get("from"), q.Get("to")
+	from, to = q.Get("from"), q.Get("to")
 	if q.Get("range") == "all" {
-		from, to = "0000-01-01", today
-	}
-	if from == "" && to == "" {
-		from = time.Now().AddDate(0, 0, -6).Format("2006-01-02")
-		to = today
+		return "0000-01-01", today
 	}
 	validDay := func(d string) bool { _, err := time.Parse("2006-01-02", d); return err == nil }
 	if !validDay(from) {
@@ -2072,25 +2317,25 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		to = ""
 	}
 	if from == "" && to == "" {
-		// 缺省或参数非法：近 7 天
-		from = time.Now().AddDate(0, 0, -6).Format("2006-01-02")
+		return time.Now().AddDate(0, 0, -6).Format("2006-01-02"), today
+	}
+	if from == "" {
+		from = "0000-01-01"
+	}
+	if to == "" {
 		to = today
-	} else {
-		if from == "" {
-			from = "0000-01-01"
-		}
-		if to == "" {
-			to = today
-		}
 	}
 	if from > to {
 		from, to = to, from
 	}
+	return from, to
+}
 
-	rows, reqs, errs, ptok, ctok, cktok := s.db.QueryStats(from, to)
-	// 明细里的供应商展示为名称（库里存的是 ID）；旧日志无 ID 时按平台模型唯一成员反查
-	nameByID := map[string]string{}
-	modelToProv := map[string]string{}
+// providerNameMaps 构建「供应商 ID→名称」与「平台模型名→唯一成员供应商名」映射，
+// 用于把历史日志里的 ID/空值展示成可读名称。
+func (s *Server) providerNameMaps() (nameByID, modelToProv map[string]string) {
+	nameByID = map[string]string{}
+	modelToProv = map[string]string{}
 	s.store.View(func(c *Config) {
 		for _, p := range c.Providers {
 			nameByID[p.ID] = p.Name
@@ -2115,18 +2360,12 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	})
-	for i := range rows {
-		if n, ok := nameByID[rows[i].ProviderID]; ok && n != "" {
-			rows[i].ProviderID = n
-			continue
-		}
-		if rows[i].ProviderID == "" {
-			if n, ok := modelToProv[rows[i].Model]; ok {
-				rows[i].ProviderID = n
-			}
-		}
-	}
-	// 同 日+供应商+模型 合并（历史日志无 provider_id，会与迁移后的新日志拆成两行）
+	return nameByID, modelToProv
+}
+
+// mergeDailyStats 把同一（日+供应商+模型）的多行合并成一行
+// （历史日志无 provider_id，会与迁移后的新日志拆成两行）。
+func mergeDailyStats(rows []DailyStat) []DailyStat {
 	merged := make([]DailyStat, 0, len(rows))
 	rowIdx := map[string]int{}
 	for _, r := range rows {
@@ -2145,11 +2384,12 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		rowIdx[k] = len(merged)
 		merged = append(merged, r)
 	}
-	rows = merged
+	return merged
+}
 
-	// 汇总口径与明细一致：有业务口径用业务口径，历史行（creq=0）退回尝试数
-	var creq, cfail, legacyRows int64
-	finalDays := s.db.DaysWithFinal()
+// aggregateClientTotals 汇总业务口径：有业务口径用业务口径，
+// 历史行（creq=0 或当天无 final 日志）退回尝试数，并统计历史行数。
+func aggregateClientTotals(rows []DailyStat, finalDays map[string]bool) (creq, cfail, legacyRows int64) {
 	for _, r := range rows {
 		if r.CReq > 0 && finalDays[r.Day] {
 			creq += r.CReq
@@ -2162,6 +2402,27 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	return creq, cfail, legacyRows
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	from, to := parseStatsRange(r.URL.Query())
+
+	rows, reqs, errs, ptok, ctok, cktok := s.db.QueryStats(from, to)
+	nameByID, modelToProv := s.providerNameMaps()
+	for i := range rows {
+		if n, ok := nameByID[rows[i].ProviderID]; ok && n != "" {
+			rows[i].ProviderID = n
+			continue
+		}
+		if rows[i].ProviderID == "" {
+			if n, ok := modelToProv[rows[i].Model]; ok {
+				rows[i].ProviderID = n
+			}
+		}
+	}
+	rows = mergeDailyStats(rows)
+	creq, cfail, legacyRows := aggregateClientTotals(rows, s.db.DaysWithFinal())
 
 	fromTs := dayStartUnix(from)
 	toTs := dayStartUnix(to) + 86400 - 1 // 当天 23:59:59
@@ -2181,6 +2442,228 @@ func dayStartUnix(day string) int64 {
 		return 0
 	}
 	return t.Unix()
+}
+
+// handleProvidersBatch 供应商批量操作：批量启用/停用。body: {"ids":[...],"enabled":bool}
+func (s *Server) handleProvidersBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "仅支持 POST")
+		return
+	}
+	var body struct {
+		IDs     []string `json:"ids"`
+		Enabled bool     `json:"enabled"`
+	}
+	if err := readJSON(r, &body); err != nil || len(body.IDs) == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "请求体需含非空 ids 数组")
+		return
+	}
+	want := map[string]bool{}
+	for _, id := range body.IDs {
+		want[id] = true
+	}
+	var touched int
+	s.store.Update(func(c *Config) {
+		for i := range c.Providers {
+			if want[c.Providers[i].ID] {
+				c.Providers[i].Enabled = body.Enabled
+				touched++
+			}
+		}
+	})
+	s.invalidateUpstreams()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": touched})
+}
+
+// handleProvidersHealth 供应商健康看板：启用 key 数、当前并发、冷却 key 数、
+// 近 N 分钟成功率、最近错误摘要、额度/熔断状态。只读内存状态 + 一次聚合查询。
+func (s *Server) handleProvidersHealth(w http.ResponseWriter, r *http.Request) {
+	var provs []Provider
+	var windowMin int
+	s.store.View(func(c *Config) {
+		provs = append(provs, c.Providers...)
+		windowMin = c.Settings.HealthWindowMinutes
+	})
+	if windowMin <= 0 {
+		windowMin = 60
+	}
+	since := time.Now().Add(-time.Duration(windowMin) * time.Minute).Unix()
+
+	snap := s.router.Snapshot()
+	provSnap := s.router.ProviderSnapshot()
+
+	type keyHealth struct {
+		Key           string `json:"key"`
+		Note          string `json:"note,omitempty"`
+		Inflight      int    `json:"inflight"`
+		CooldownLeft  int    `json:"cooldown_left,omitempty"`
+		Disabled      bool   `json:"disabled,omitempty"`
+		MaxInflight   int    `json:"max_inflight,omitempty"`
+		Calls, OK, Err int64  `json:"-"`
+	}
+	type provHealth struct {
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		Enabled      bool   `json:"enabled"`
+		KeyCount     int    `json:"key_count"`
+		EnabledKeys  int    `json:"enabled_keys"`
+		Inflight     int    `json:"inflight"`
+		CoolingKeys  int    `json:"cooling_keys"`
+		Calls        int64  `json:"calls"`
+		Errors       int64  `json:"errors"`
+		SuccessRate  any    `json:"success_rate"` // 无调用时为 nil（前端显示 —）
+		LastError    string `json:"last_error,omitempty"`
+		ExhaustedSec int    `json:"exhausted_sec,omitempty"`
+		BreakerSec   int    `json:"breaker_sec,omitempty"`
+		Keys         []keyHealth `json:"keys"`
+		// MemberHits 上游模型名 → [命中次数, 失败次数]
+		MemberHits map[string][2]int64 `json:"member_hits,omitempty"`
+	}
+
+	out := make([]provHealth, 0, len(provs))
+	for _, p := range provs {
+		ph := provHealth{ID: p.ID, Name: p.Name, Enabled: p.Enabled}
+		byKey := s.db.LogCountsByUpKey(p.ID, since)
+		// key 统计按掩码匹配（日志里存的是 MaskKey 后的值）
+		var inflight, cooling int
+		var calls, errs int64
+		for _, k := range p.Keys {
+			masked := MaskKey(k.Key)
+			st := snap[p.ID+"|k|"+k.Key]
+			kh := keyHealth{Key: masked, Note: k.Note, Inflight: st[0], CooldownLeft: st[2],
+				Disabled: k.Disabled, MaxInflight: k.MaxInflight}
+			if cnt, ok := byKey[masked]; ok {
+				kh.Calls, kh.OK, kh.Err = cnt[0], cnt[1], cnt[2]
+			}
+			inflight += st[0]
+			if st[2] > 0 {
+				cooling++
+			}
+			calls += kh.Calls
+			errs += kh.Err
+			ph.KeyCount++
+			if !k.Disabled && k.Key != "" {
+				ph.EnabledKeys++
+			}
+			ph.Keys = append(ph.Keys, kh)
+		}
+		ph.Inflight = inflight
+		ph.CoolingKeys = cooling
+		ph.Calls = calls
+		ph.Errors = errs
+		if calls > 0 {
+			ph.SuccessRate = float64(calls-errs) * 100 / float64(calls)
+		}
+		// 最近一条错误摘要
+		if recent := s.db.QueryLogsFiltered(LogFilter{ProviderID: p.ID, Status: 1, FromTs: since}, 1, 0); len(recent) > 0 {
+			ph.LastError = recent[0].Error
+		}
+		if st, ok := provSnap[p.ID]; ok {
+			ph.ExhaustedSec, ph.BreakerSec = st[0], st[1]
+		}
+		// 成员级命中分布（按上游模型名聚合，供平台模型成员健康展示）
+		ph.MemberHits = s.db.MemberHits(p.ID, since)
+		out = append(out, ph)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"window_minutes": windowMin, "providers": out})
+}
+
+// handleProviderDiagnose 连通性诊断：DNS → TCP → HTTP GET /models，逐步报告结果。
+// 不写日志表、不计入统计，纯只读排查工具。
+func (s *Server) handleProviderDiagnose(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var prov Provider
+	exists := false
+	s.store.View(func(c *Config) { prov, exists = c.FindProvider(id) })
+	if !exists {
+		writeErr(w, http.StatusNotFound, "not_found", "供应商不存在")
+		return
+	}
+	type step struct {
+		Name      string `json:"name"`
+		OK        bool   `json:"ok"`
+		Detail    string `json:"detail,omitempty"`
+		LatencyMs int64  `json:"latency_ms"`
+	}
+	steps := []step{}
+	overall := true
+
+	// 解析 BaseURL
+	u, err := urlpkg.Parse(prov.BaseURL)
+	if err != nil || u.Host == "" {
+		steps = append(steps, step{Name: "解析 Base URL", OK: false, Detail: "地址不合法: " + prov.BaseURL})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "steps": steps, "hint": "请检查 Base URL 格式"})
+		return
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	steps = append(steps, step{Name: "解析 Base URL", OK: true, Detail: u.Host})
+
+	// DNS
+	dnsStart := time.Now()
+	addrs, derr := net.LookupHost(host)
+	dnsMs := time.Since(dnsStart).Milliseconds()
+	if derr != nil {
+		overall = false
+		steps = append(steps, step{Name: "DNS 解析", OK: false, Detail: derr.Error(), LatencyMs: dnsMs})
+	} else {
+		detail := host + " → " + strings.Join(addrs, ", ")
+		if len(addrs) == 0 {
+			overall = false
+		}
+		steps = append(steps, step{Name: "DNS 解析", OK: len(addrs) > 0, Detail: detail, LatencyMs: dnsMs})
+	}
+
+	// TCP（3 秒）
+	tcpStart := time.Now()
+	conn, cerr := net.DialTimeout("tcp", net.JoinHostPort(host, port), healthProbeTimeout)
+	tcpMs := time.Since(tcpStart).Milliseconds()
+	if cerr != nil {
+		overall = false
+		hint := "无法建立 TCP 连接。常见原因：① 服务未启动或端口不对；② 容器网络不通（网关容器访问宿主 LAN IP 会被拦，请用容器名）；③ 需要代理"
+		steps = append(steps, step{Name: "TCP 连接", OK: false, Detail: cerr.Error() + "（" + net.JoinHostPort(host, port) + "）", LatencyMs: tcpMs})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "steps": steps, "hint": hint})
+		return
+	}
+	conn.Close()
+	steps = append(steps, step{Name: "TCP 连接", OK: true, Detail: net.JoinHostPort(host, port), LatencyMs: tcpMs})
+
+	// HTTP GET /models
+	keys := prov.EnabledKeys()
+	key := ""
+	if len(keys) > 0 {
+		key = keys[0].Key
+	}
+	httpStart := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), remoteModelsTimeout)
+	models, herr := s.getUpstream(prov).Models(ctx, key)
+	cancel()
+	httpMs := time.Since(httpStart).Milliseconds()
+	if herr != nil {
+		overall = false
+		detail := herr.Error()
+		hint := ""
+		switch {
+		case strings.Contains(detail, "401") || strings.Contains(detail, "403"):
+			hint = "服务可达，但鉴权失败：请检查密钥是否正确，或在「模型目录请求头」里补充该上游要求的鉴权头"
+		case strings.Contains(detail, "404"):
+			hint = "服务可达，但 /models 路径不存在：确认 Base URL 是否已包含正确的 /v1 前缀"
+		case strings.Contains(detail, "timeout") || strings.Contains(detail, "deadline"):
+			hint = "HTTP 层超时：服务可能响应过慢，或链路质量差"
+		}
+		steps = append(steps, step{Name: "GET /models", OK: false, Detail: detail, LatencyMs: httpMs})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "steps": steps, "hint": hint})
+		return
+	}
+	steps = append(steps, step{Name: "GET /models", OK: true, Detail: fmt.Sprintf("返回 %d 个模型", len(models)), LatencyMs: httpMs})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": overall, "steps": steps})
 }
 
 func (s *Server) handleProbe(w http.ResponseWriter, r *http.Request) {
@@ -2230,20 +2713,53 @@ func (s *Server) handleProbe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// handleLogs 请求日志，分页返回（新→旧）。参数：page（从 1 起）、page_size（默认 50，上限 200）。
+// handleLogs 请求日志，分页返回（新→旧）。
+// 参数：page、page_size、model、provider_id、status(0/1/2)、from、to、q（关键词）、up_key。
+// 筛选与分页共用同一条件，total 为筛选后总数。
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	page := 1
-	if v, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && v > 0 {
+	if v, err := strconv.Atoi(q.Get("page")); err == nil && v > 0 {
 		page = v
 	}
-	size := 50
-	if v, err := strconv.Atoi(r.URL.Query().Get("page_size")); err == nil && v > 0 {
+	size := defaultLogPageSize
+	if v, err := strconv.Atoi(q.Get("page_size")); err == nil && v > 0 {
 		size = v
 	}
-	if size > 200 {
-		size = 200
+	if size > maxLogPageSize {
+		size = maxLogPageSize
 	}
-	total := s.db.CountLogs()
+
+	f := LogFilter{Status: -1}
+	if v := strings.TrimSpace(q.Get("model")); v != "" {
+		f.Model = v
+	}
+	if v := strings.TrimSpace(q.Get("provider_id")); v != "" {
+		f.ProviderID = v
+	}
+	if v := q.Get("status"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 2 {
+			f.Status = n
+		}
+	}
+	if v := q.Get("from"); v != "" {
+		if ts, err := parseDayStart(v); err == nil {
+			f.FromTs = ts
+		}
+	}
+	if v := q.Get("to"); v != "" {
+		if ts, err := parseDayEnd(v); err == nil {
+			f.ToTs = ts
+		}
+	}
+	if v := strings.TrimSpace(q.Get("q")); v != "" {
+		f.Keyword = v
+	}
+	if v := strings.TrimSpace(q.Get("up_key")); v != "" {
+		f.UpKey = v
+	}
+
+	total := s.db.CountLogsFiltered(f)
 	pages := (total + int64(size) - 1) / int64(size)
 	if pages < 1 {
 		pages = 1
@@ -2251,8 +2767,106 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if int64(page) > pages {
 		page = int(pages)
 	}
-	logs := s.db.QueryLogsPaged(size, (page-1)*size)
+	logs := s.db.QueryLogsFiltered(f, size, (page-1)*size)
 	writeJSON(w, http.StatusOK, map[string]any{"logs": logs, "total": total, "page": page, "page_size": size})
+}
+
+// handleLogsExport 按当前筛选导出 CSV（UTF-8 BOM，Excel 直接打开不乱码）。
+// 流式分批写出，避免大结果集占内存；单次最多导出 maxExportRows 行。
+func (s *Server) handleLogsExport(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := LogFilter{Status: -1}
+	if v := strings.TrimSpace(q.Get("model")); v != "" {
+		f.Model = v
+	}
+	if v := strings.TrimSpace(q.Get("provider_id")); v != "" {
+		f.ProviderID = v
+	}
+	if v := q.Get("status"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 2 {
+			f.Status = n
+		}
+	}
+	if v := q.Get("from"); v != "" {
+		if ts, err := parseDayStart(v); err == nil {
+			f.FromTs = ts
+		}
+	}
+	if v := q.Get("to"); v != "" {
+		if ts, err := parseDayEnd(v); err == nil {
+			f.ToTs = ts
+		}
+	}
+	if v := strings.TrimSpace(q.Get("q")); v != "" {
+		f.Keyword = v
+	}
+	if v := strings.TrimSpace(q.Get("up_key")); v != "" {
+		f.UpKey = v
+	}
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="gateway-logs.csv"`)
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte{0xEF, 0xBB, 0xBF}) // UTF-8 BOM
+	bw := bufio.NewWriter(w)
+	defer bw.Flush()
+	bw.WriteString("时间,密钥备注,平台模型,供应商,上游模型,上游密钥,状态,状态码,延迟ms,首字ms,输入tokens,输出tokens,错误\n")
+
+	const batch = 1000
+	offset := 0
+	for offset < maxExportRows {
+		rows := s.db.QueryLogsFiltered(f, batch, offset)
+		if len(rows) == 0 {
+			break
+		}
+		for _, l := range rows {
+			status := "成功"
+			if l.Status == 1 {
+				status = "失败"
+			} else if l.Status == 2 {
+				status = "中断"
+			}
+			fields := []string{
+				time.Unix(l.Time, 0).Format("2006-01-02 15:04:05"),
+				l.KeyNote, l.Model, l.Provider, l.UpModel, l.UpKey,
+				status, strconv.Itoa(l.HTTPStatus), strconv.FormatInt(l.Latency, 10), strconv.FormatInt(l.TTFT, 10),
+				strconv.FormatInt(l.PromptTok, 10), strconv.FormatInt(l.ComplTok, 10),
+				csvEscape(l.Error),
+			}
+			bw.WriteString(strings.Join(fields, ",") + "\n")
+		}
+		bw.Flush()
+		if len(rows) < batch {
+			break
+		}
+		offset += batch
+	}
+}
+
+// csvEscape 转义 CSV 字段（含逗号/引号/换行时加引号）。
+func csvEscape(s string) string {
+	if strings.ContainsAny(s, ",\"\n\r") {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+	}
+	return s
+}
+
+// parseDayStart 解析 YYYY-MM-DD 为当地时区当天 00:00:00 的 Unix 秒。
+func parseDayStart(day string) (int64, error) {
+	t, err := time.ParseInLocation("2006-01-02", day, time.Local)
+	if err != nil {
+		return 0, err
+	}
+	return t.Unix(), nil
+}
+
+// parseDayEnd 解析 YYYY-MM-DD 为当地时区当天 23:59:59 的 Unix 秒。
+func parseDayEnd(day string) (int64, error) {
+	ts, err := parseDayStart(day)
+	if err != nil {
+		return 0, err
+	}
+	return ts + 86400 - 1, nil
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -2318,7 +2932,25 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				}
 				c.Settings.LogRetentionDays = days
 			}
+			if body.StickyMaxEntries > 0 {
+				v := body.StickyMaxEntries
+				if v > 1000000 {
+					v = 1000000
+				}
+				c.Settings.StickyMaxEntries = v
+			}
+			if body.HealthWindowMinutes > 0 {
+				v := body.HealthWindowMinutes
+				if v > 1440 {
+					v = 1440
+				}
+				c.Settings.HealthWindowMinutes = v
+			}
 		})
+		// sticky 上限实时生效到选路器
+		var stickyMax int
+		s.store.View(func(c *Config) { stickyMax = c.Settings.StickyMaxEntries })
+		s.router.SetStickyMax(stickyMax)
 		s.invalidateUpstreams()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
@@ -2371,12 +3003,12 @@ func (s *Server) autoImportAll() {
 	for _, p := range provs {
 		pkeys := p.EnabledKeys()
 		if len(pkeys) == 0 {
-			log.Printf("[seed] 跳过 %s：尚未配置密钥", p.Name)
+			logInfo("[seed] 跳过，尚未配置密钥", "provider", p.Name)
 			continue
 		}
 		models, err := s.getUpstream(p).Models(ctx, pkeys[0].Key)
 		if err != nil {
-			log.Printf("[seed] 拉取 %s 模型目录失败（可在面板手动获取）: %v", p.Name, err)
+			logWarn("[seed] 拉取模型目录失败（可在面板手动获取）", "provider", p.Name, "err", err)
 			continue
 		}
 		names := make([]string, 0, len(models))
@@ -2415,7 +3047,7 @@ func (s *Server) autoImportAll() {
 				}
 			}
 		})
-		log.Printf("[seed] %s 已导入 %d 个模型并建立同名平台模型", p.Name, len(names))
+		logInfo("[seed] 已导入模型并建立同名平台模型", "provider", p.Name, "models", len(names))
 	}
 	_ = s.store.Flush()
 }
@@ -2475,14 +3107,21 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/admin/api/keys/{key}", s.requireAuth(s.handleKeyByID))
 	mux.HandleFunc("GET /admin/api/stats", s.requireAuth(s.handleStats))
 	mux.HandleFunc("POST /admin/api/probe", s.requireAuth(s.handleProbe))
+	mux.HandleFunc("GET /admin/api/providers/health", s.requireAuth(s.handleProvidersHealth))
+	mux.HandleFunc("POST /admin/api/providers/batch", s.requireAuth(s.handleProvidersBatch))
+	mux.HandleFunc("POST /admin/api/providers/{id}/diagnose", s.requireAuth(s.handleProviderDiagnose))
 	mux.HandleFunc("GET /admin/api/logs", s.requireAuth(s.handleLogs))
+	mux.HandleFunc("GET /admin/api/logs/export", s.requireAuth(s.handleLogsExport))
 	mux.HandleFunc("POST /admin/api/models/test", s.requireAuth(s.handleModelTest))
 	mux.HandleFunc("/admin/api/settings", s.requireAuth(s.handleSettings))
 	mux.HandleFunc("GET /admin/api/config/export", s.requireAuth(s.handleConfigExport))
 	mux.HandleFunc("POST /admin/api/config/import", s.requireAuth(s.handleConfigImport))
 	mux.HandleFunc("POST /admin/api/providers/{id}/recover", s.requireAuth(s.handleProviderRecover))
 
-	// 内嵌面板
+	// 内嵌面板与静态资源
+	mux.HandleFunc("/admin/app.css", s.panelCSSHandler)
+	mux.HandleFunc("/admin/app.js", s.panelJSHandler)
+	mux.HandleFunc("/admin/pure.js", s.panelPureJSHandler)
 	mux.HandleFunc("/admin", s.panelHandler)
 	mux.HandleFunc("/admin/", s.panelHandler)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -2493,7 +3132,8 @@ func (s *Server) Routes() http.Handler {
 		http.NotFound(w, r)
 	})
 
-	return s.timingMiddleware(s.corsMiddleware(mux))
+	// recoverMiddleware 必须是最外层：任何 handler panic 都转成 500，避免拖垮连接。
+	return s.recoverMiddleware(s.timingMiddleware(s.corsMiddleware(mux)))
 }
 
 // clientGone 判断错误是否来自「客户端主动断开」（而非上游故障或本地超时看门狗）。
@@ -2516,11 +3156,22 @@ func cancelMsg(committed bool, err error) string {
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	wrote  bool // 是否已向客户端写出（panic 兜底判定用）
 }
 
 func (w *statusWriter) WriteHeader(code int) {
 	w.status = code
-	w.ResponseWriter.WriteHeader(code)
+	if !w.wrote {
+		w.wrote = true
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if !w.wrote {
+		w.wrote = true
+	}
+	return w.ResponseWriter.Write(b)
 }
 
 // Flush 透传：不实现它会导致包装后的 ResponseWriter 丢失 http.Flusher，
@@ -2536,6 +3187,28 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // timingMiddleware 记录慢请求（>800ms）与关键诊断路径（登录/鉴权/统计/面板），
 // 用于区分「服务端慢」与「链路/客户端慢」。
+// recoverMiddleware 捕获 handler panic，记 error 日志（含栈）并返回 500。
+// 若响应已开始写出（流式），无法再改状态码，仅记录并中止本次请求。
+func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw, _ := w.(*statusWriter)
+		defer func() {
+			rec := recover()
+			if rec == nil {
+				return
+			}
+			if rec == http.ErrAbortHandler { // 标准库约定的静默中止，不算故障
+				panic(rec)
+			}
+			logError("[panic] handler panic", "method", r.Method, "path", r.URL.Path, "panic", fmt.Sprint(rec), "stack", string(debug.Stack()))
+			if sw == nil || !sw.wrote {
+				writeErr(w, http.StatusInternalServerError, "internal_error", "服务内部错误")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) timingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 面板与管理接口禁用长连接：容器重建后旧连接会变成「半死」状态，
@@ -2556,7 +3229,7 @@ func (s *Server) timingMiddleware(next http.Handler) http.Handler {
 		keyPath := p == "/admin/api/login" || p == "/admin/api/auth" || p == "/admin/api/stats" || p == "/" || p == "/admin"
 		if keyPath || d > 800*time.Millisecond {
 			_, hasCookie := r.Cookie(sessionCookie)
-			log.Printf("[req] %s %s %d %dms from=%s cookie=%v ua=%q", r.Method, p, sw.status, d.Milliseconds(), clientIP(r), hasCookie, ua)
+			logInfo("[req]", "method", r.Method, "path", p, "status", sw.status, "duration_ms", d.Milliseconds(), "ip", clientIP(r), "cookie", hasCookie, "ua", ua)
 		}
 	})
 }

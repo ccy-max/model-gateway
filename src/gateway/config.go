@@ -160,6 +160,8 @@ type Settings struct {
 	PreCommitHeartbeatSec int `json:"pre_commit_heartbeat_sec"`    // 首字前心跳间隔（秒），默认 5；0=关闭。防止客户端因长时间无数据而断开
 	DebugPayloads        bool `json:"debug_payloads"`              // 开启后请求日志额外记录请求/响应报文
 	LogRetentionDays     int  `json:"log_retention_days"`          // 请求日志保留天数（<=0 视为 30）
+	StickyMaxEntries     int  `json:"sticky_max_entries"`          // 会话粘性条目上限（<=0 视为 8192）
+	HealthWindowMinutes  int  `json:"health_window_minutes"`       // 供应商健康看板统计窗口（分钟，默认 60）
 }
 
 // DailyStat 单日按 供应商×平台模型 聚合的用量（含失败尝试）。
@@ -190,8 +192,9 @@ type RequestLog struct {
 	ProviderID string `json:"provider_id,omitempty"`
 	UpModel    string `json:"upstream_model,omitempty"`
 	UpKey      string `json:"upstream_key,omitempty"`
-	Status    int    `json:"status"`
-	Latency   int64  `json:"latency_ms"`
+	Status     int    `json:"status"`
+	HTTPStatus int    `json:"http_status"` // 上游返回的 HTTP 状态码（0=未收到响应，如网络错误/超时）
+	Latency    int64  `json:"latency_ms"`
 	Stream    bool   `json:"stream"`
 	PromptTok int64  `json:"prompt_tokens,omitempty"`
 	ComplTok  int64  `json:"completion_tokens,omitempty"`
@@ -252,6 +255,18 @@ func (c *Config) Normalize() {
 	}
 	if c.Settings.ModelsTimeoutSec <= 0 {
 		c.Settings.ModelsTimeoutSec = 15
+	}
+	if c.Settings.StickyMaxEntries <= 0 {
+		c.Settings.StickyMaxEntries = defaultStickyMax
+	}
+	if c.Settings.StickyMaxEntries > 1000000 {
+		c.Settings.StickyMaxEntries = 1000000
+	}
+	if c.Settings.HealthWindowMinutes <= 0 {
+		c.Settings.HealthWindowMinutes = 60
+	}
+	if c.Settings.HealthWindowMinutes > 1440 {
+		c.Settings.HealthWindowMinutes = 1440
 	}
 	if c.Settings.CooldownBaseSec <= 0 {
 		c.Settings.CooldownBaseSec = 10
@@ -373,7 +388,23 @@ func (s *Store) Load() error {
 	}
 	var cfg Config
 	if err := json.Unmarshal(b, &cfg); err != nil {
-		return err
+		// 主文件损坏：尝试上一版备份，避免一次写坏就丢失全部配置
+		bakPath := s.path + ".bak"
+		bb, berr := os.ReadFile(bakPath)
+		if berr != nil {
+			return err
+		}
+		var bcfg Config
+		if berr := json.Unmarshal(bb, &bcfg); berr != nil {
+			return err
+		}
+		logWarn("[store] 主配置解析失败，已回退备份", "err", err, "backup", bakPath)
+		bcfg.Normalize()
+		s.mu.Lock()
+		s.cfg = bcfg
+		s.dirty = true // 触发一次落盘，把损坏的主文件覆盖为可用内容
+		s.mu.Unlock()
+		return nil
 	}
 	cfg.Normalize()
 	s.mu.Lock()
@@ -419,6 +450,12 @@ func (s *Store) flushLocked() error {
 	tmp := s.path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
+	}
+	// 保留上一版：把现有文件复制为 .bak（仅 1 份，磁盘占用约 2 倍配置大小）
+	if _, err := os.Stat(s.path); err == nil {
+		if prev, rerr := os.ReadFile(s.path); rerr == nil {
+			_ = os.WriteFile(s.path+".bak", prev, 0o600)
+		}
 	}
 	if err := os.Rename(tmp, s.path); err != nil {
 		return err

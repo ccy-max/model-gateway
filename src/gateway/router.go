@@ -43,11 +43,12 @@ type providerState struct {
 // 熔断语义：连续失败进入指数冷却（base*2^(n-1)，封顶 max），冷却到期即恢复
 // （相当于半开探测——下一请求放行，成功清零，失败翻倍再冷）。
 type Router struct {
-	mu      sync.Mutex
-	states  map[string]*memberState
-	provs   map[string]*providerState
-	sticky  map[string]*stickyEntry
-	nowFunc func() time.Time
+	mu       sync.Mutex
+	states   map[string]*memberState
+	provs    map[string]*providerState
+	sticky   map[string]*stickyEntry
+	nowFunc  func() time.Time
+	stickyMax int // sticky 条目上限（<=0 用默认 8192）
 }
 
 // NewRouter 创建选路器。
@@ -294,14 +295,18 @@ func (r *Router) RecordSticky(stickyKey, memberKey string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.sticky) > 8192 { // 粗粒度防膨胀
+	limit := r.stickyMax
+	if limit <= 0 {
+		limit = defaultStickyMax
+	}
+	if len(r.sticky) > limit {
 		cut := r.nowFunc().Add(-time.Hour)
 		for k, e := range r.sticky {
 			if e.seen.Before(cut) {
 				delete(r.sticky, k)
 			}
 		}
-		if len(r.sticky) > 8192 {
+		if len(r.sticky) > limit {
 			r.sticky = map[string]*stickyEntry{}
 		}
 	}
@@ -312,6 +317,56 @@ func (r *Router) RecordSticky(stickyKey, memberKey string) {
 	}
 	e.used++
 	e.seen = r.nowFunc()
+}
+
+// defaultStickyMax sticky 条目默认上限。
+const defaultStickyMax = 8192
+
+// SetStickyMax 设置 sticky 条目上限（<=0 用默认值）。配置变更时调用。
+func (r *Router) SetStickyMax(n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stickyMax = n
+}
+
+// PruneOlderThan 清理超期的 sticky 条目与已结束的冷却状态，返回清理数量。
+// 由后台 ticker 周期调用，避免低流量下过期条目长期驻留。
+func (r *Router) PruneOlderThan(d time.Duration) int {
+	if d <= 0 {
+		d = time.Hour
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cut := r.nowFunc().Add(-d)
+	n := 0
+	for k, e := range r.sticky {
+		if e.seen.Before(cut) {
+			delete(r.sticky, k)
+			n++
+		}
+	}
+	// 冷却/熔断已到期的状态条目也可回收（无并发在途时）
+	now := r.nowFunc()
+	for k, st := range r.states {
+		if st.inflight == 0 && st.cooldownUntil.Before(now) && len(st.hits) == 0 {
+			delete(r.states, k)
+			n++
+		}
+	}
+	for k, ps := range r.provs {
+		if ps.exhaustedUntil.Before(now) && ps.breakerUntil.Before(now) && ps.consecFails == 0 {
+			delete(r.provs, k)
+			n++
+		}
+	}
+	return n
+}
+
+// StickyCount 当前 sticky 条目数（诊断用）。
+func (r *Router) StickyCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.sticky)
 }
 
 // CooldownLeft 返回成员剩余冷却秒数（0 表示未冷却），供面板展示。

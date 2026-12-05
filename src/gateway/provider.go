@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -35,7 +34,7 @@ func newProxyTransport(proxy string) *http.Transport {
 		if err == nil && pu.Scheme != "" && pu.Host != "" {
 			tr.Proxy = http.ProxyURL(pu)
 		} else {
-			log.Printf("[upstream] 代理地址无效，降级直连: %q", px)
+			logWarn("[upstream] 代理地址无效，降级直连", "proxy", px)
 		}
 	}
 	return tr
@@ -117,13 +116,13 @@ func (u *upstream) Models(ctx context.Context, key string) ([]remoteModel, error
 			req.Header.Set(h, v)
 		}
 	}
-	client := &http.Client{Timeout: 20 * time.Second, Transport: u.tr}
+	client := &http.Client{Timeout: modelsClientTimeout, Transport: u.tr}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, modelsRespLimit))
 	if err != nil {
 		return nil, err
 	}

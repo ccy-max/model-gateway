@@ -9,7 +9,6 @@ package gateway
 import (
 	"database/sql"
 	"encoding/json"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,6 +62,7 @@ CREATE TABLE IF NOT EXISTS request_logs (
 	up_model TEXT DEFAULT '',
 	up_key TEXT DEFAULT '',
 	status INTEGER DEFAULT 0,
+	http_status INTEGER DEFAULT 0,
 	latency_ms INTEGER DEFAULT 0,
 	ttft_ms INTEGER DEFAULT 0,
 	stream INTEGER DEFAULT 0,
@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS daily_stats (
 		"ALTER TABLE daily_stats ADD COLUMN ttft_n INTEGER DEFAULT 0",
 		"ALTER TABLE request_logs ADD COLUMN req_id TEXT DEFAULT ''",
 		"ALTER TABLE request_logs ADD COLUMN final INTEGER DEFAULT 0",
+		"ALTER TABLE request_logs ADD COLUMN http_status INTEGER DEFAULT 0",
 		"ALTER TABLE daily_stats ADD COLUMN creq INTEGER DEFAULT 0",
 		"ALTER TABLE daily_stats ADD COLUMN cfail INTEGER DEFAULT 0",
 	} {
@@ -111,9 +112,114 @@ CREATE TABLE IF NOT EXISTS daily_stats (
 			return err
 		}
 	}
+	// 查询索引：日志筛选（模型/供应商/状态 + 时间）与按 req_id 关联重试用。
+	// 与列迁移同样容错：已存在时报 "duplicate"/"already exists" 均忽略。
+	for _, idx := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_logs_model_ts ON request_logs(model, ts)",
+		"CREATE INDEX IF NOT EXISTS idx_logs_provider_ts ON request_logs(provider_id, ts)",
+		"CREATE INDEX IF NOT EXISTS idx_logs_status_ts ON request_logs(status, ts)",
+		"CREATE INDEX IF NOT EXISTS idx_logs_reqid ON request_logs(req_id)",
+		"CREATE INDEX IF NOT EXISTS idx_logs_upkey_ts ON request_logs(up_key, ts)",
+	} {
+		if _, err := d.db.Exec(idx); err != nil &&
+			!strings.Contains(err.Error(), "already exists") &&
+			!strings.Contains(err.Error(), "duplicate") {
+			return err
+		}
+	}
 	// 用请求日志重算有日志日期的每日统计（修复历史统计错数，幂等）
 	d.RebuildStatsFromLogs()
+	// 回填历史记录的 http_status（旧版本未存该列，可从 error 文案/status 推断）
+	d.BackfillHTTPStatus()
 	return nil
+}
+
+// BackfillHTTPStatus 回填 http_status=0 的历史记录（幂等，可重复执行）：
+//   - status=0 成功 → 200
+//   - status=1 失败且 error 以三位状态码开头 → 该状态码
+//   - status=2 客户端中断 → 保持 0（展示为「中断」）
+//   - 其他无法推断的保持 0（前端退回三态文案）
+//
+// 只在首次升级后产生一次性写放大；后续启动因没有 http_status=0 的成功/可解析失败行而立即返回。
+func (d *DB) BackfillHTTPStatus() {
+	// 成功记录统一记 200
+	if _, err := d.db.Exec(`UPDATE request_logs SET http_status = 200 WHERE status = 0 AND http_status = 0`); err != nil {
+		logWarn("[db] 回填 http_status(成功) 失败", "err", err)
+		return
+	}
+	// 失败记录：error 形如 "400 xxx" / "429 xxx"，取前三位
+	rows, err := d.db.Query(`SELECT id, error FROM request_logs WHERE status = 1 AND http_status = 0 AND error <> ''`)
+	if err != nil {
+		logWarn("[db] 回填 http_status(失败) 查询失败", "err", err)
+		return
+	}
+	type pair struct {
+		id  int64
+		val int
+	}
+	var updates []pair
+	for rows.Next() {
+		var id int64
+		var e string
+		if err := rows.Scan(&id, &e); err != nil {
+			continue
+		}
+		if v := statusFromErrText(e); v > 0 {
+			updates = append(updates, pair{id, v})
+		}
+	}
+	rows.Close()
+	if len(updates) == 0 {
+		return
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		logWarn("[db] 回填 http_status 开事务失败", "err", err)
+		return
+	}
+	stmt, err := tx.Prepare(`UPDATE request_logs SET http_status = ? WHERE id = ?`)
+	if err != nil {
+		tx.Rollback()
+		return
+	}
+	for _, u := range updates {
+		stmt.Exec(u.val, u.id)
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		logWarn("[db] 回填 http_status 提交失败", "err", err)
+		return
+	}
+	logInfo("[db] 已回填历史 http_status", "rows", len(updates))
+}
+
+// statusFromErrText 从错误文案前三位解析 HTTP 状态码（100~599 且后跟空格或结尾）。
+func statusFromErrText(e string) int {
+	if len(e) < 3 {
+		return 0
+	}
+	if e[0] < '1' || e[0] > '5' {
+		return 0
+	}
+	for i := 0; i < 3; i++ {
+		if e[i] < '0' || e[i] > '9' {
+			return 0
+		}
+	}
+	if len(e) > 3 && e[3] != ' ' {
+		return 0
+	}
+	n := int(e[0]-'0')*100 + int(e[1]-'0')*10 + int(e[2]-'0')
+	if n < 100 || n > 599 {
+		return 0
+	}
+	return n
+}
+
+// Ping 探测数据库可用性（/health 用）。
+func (d *DB) Ping() error {
+	var n int
+	return d.db.QueryRow("SELECT 1").Scan(&n)
 }
 
 // RebuildStatsFromLogs 用请求日志重算「有日志日期」的每日统计，覆盖这些日的旧聚合；
@@ -121,7 +227,7 @@ CREATE TABLE IF NOT EXISTS daily_stats (
 func (d *DB) RebuildStatsFromLogs() {
 	if _, err := d.db.Exec(`DELETE FROM daily_stats WHERE day IN
 (SELECT DISTINCT date(ts,'unixepoch','localtime') FROM request_logs)`); err != nil {
-		log.Printf("[db] 重算统计-清理旧聚合失败: %v", err)
+		logWarn("[db] 重算统计-清理旧聚合失败", "err", err)
 		return
 	}
 	if _, err := d.db.Exec(`INSERT INTO daily_stats (day,provider_id,model,requests,errors,prompt_tok,compl_tok,cached_tok,latency_sum,ttft_sum,ttft_n,creq,cfail)
@@ -132,15 +238,15 @@ SELECT date(ts,'unixepoch','localtime') AS day, provider_id, model,
        SUM(CASE WHEN final=1 THEN 1 ELSE 0 END),
        SUM(CASE WHEN final=1 AND status=1 THEN 1 ELSE 0 END)
 FROM request_logs GROUP BY day, provider_id, model`); err != nil {
-		log.Printf("[db] 重算统计失败: %v", err)
+		logWarn("[db] 重算统计失败", "err", err)
 		return
 	}
 	// 历史行（业务请求口径引入前）没有 final 标记，creq/cfail 为 0：
 	// 用尝试数回填，避免跨天汇总出现「卡处只有今天」的观感
 	if _, err := d.db.Exec(`UPDATE daily_stats SET creq=requests, cfail=errors WHERE creq=0 AND requests>0`); err != nil {
-		log.Printf("[db] 回填历史业务请求口径失败: %v", err)
+		logWarn("[db] 回填历史业务请求口径失败", "err", err)
 	}
-	log.Printf("[db] 已从请求日志重算每日统计")
+	logInfo("[db] 已从请求日志重算每日统计")
 }
 
 // Close 关闭连接。
@@ -149,12 +255,12 @@ func (d *DB) Close() { _ = d.db.Close() }
 // InsertLog 追加一条请求日志。
 func (d *DB) InsertLog(r RequestLog) {
 	_, err := d.db.Exec(`INSERT INTO request_logs
-(ts,key_note,model,provider,provider_id,up_model,up_key,status,latency_ms,ttft_ms,stream,prompt_tokens,completion_tokens,cached_tokens,req_id,final,error,debug)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.Time, r.KeyNote, r.Model, r.Provider, r.ProviderID, r.UpModel, r.UpKey, r.Status, r.Latency, r.TTFT,
+(ts,key_note,model,provider,provider_id,up_model,up_key,status,http_status,latency_ms,ttft_ms,stream,prompt_tokens,completion_tokens,cached_tokens,req_id,final,error,debug)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.Time, r.KeyNote, r.Model, r.Provider, r.ProviderID, r.UpModel, r.UpKey, r.Status, r.HTTPStatus, r.Latency, r.TTFT,
 		boolToInt(r.Stream), r.PromptTok, r.ComplTok, r.CachedTok, r.ReqID, boolToInt(r.Final), r.Error, r.Debug)
 	if err != nil {
-		log.Printf("[db] 写请求日志失败: %v", err)
+		logWarn("[db] 写请求日志失败", "err", err)
 	}
 }
 
@@ -184,7 +290,7 @@ ON CONFLICT(day,provider_id,model) DO UPDATE SET
 	cfail=cfail+excluded.cfail`,
 		day, providerID, model, boolToInt(isErr), prompt, compl, cached, latency, ttft, boolToInt(ttft > 0), creq, cfail)
 	if err != nil {
-		log.Printf("[db] 更新每日统计失败: %v", err)
+		logWarn("[db] 更新每日统计失败", "err", err)
 	}
 }
 
@@ -224,7 +330,7 @@ WHERE req_id=? ORDER BY id DESC LIMIT 1`, reqID).Scan(&id, &ts, &providerID, &mo
 		return
 	}
 	if _, err := d.db.Exec(`UPDATE request_logs SET final=1 WHERE id=?`, id); err != nil {
-		log.Printf("[db] 标记业务请求收尾失败: %v", err)
+		logWarn("[db] 标记业务请求收尾失败", "err", err)
 		return
 	}
 	day := time.Unix(ts, 0).Format("2006-01-02")
@@ -234,7 +340,7 @@ WHERE req_id=? ORDER BY id DESC LIMIT 1`, reqID).Scan(&id, &ts, &providerID, &mo
 	}
 	if _, err := d.db.Exec(`UPDATE daily_stats SET creq=creq+1, cfail=cfail+? WHERE day=? AND provider_id=? AND model=?`,
 		cfail, day, providerID, model); err != nil {
-		log.Printf("[db] 更新业务请求计数失败: %v", err)
+		logWarn("[db] 更新业务请求计数失败", "err", err)
 	}
 }
 
@@ -244,7 +350,7 @@ func (d *DB) QueryStats(from, to string) (rows []DailyStat, reqs, errs, ptok, ct
 	rs, err := d.db.Query(`SELECT day,provider_id,model,requests,errors,prompt_tok,compl_tok,cached_tok,latency_sum,ttft_sum,ttft_n,creq,cfail
 FROM daily_stats WHERE day BETWEEN ? AND ? ORDER BY day DESC`, from, to)
 	if err != nil {
-		log.Printf("[db] 查统计失败: %v", err)
+		logWarn("[db] 查统计失败", "err", err)
 		return rows, 0, 0, 0, 0, 0
 	}
 	defer rs.Close()
@@ -265,10 +371,10 @@ FROM daily_stats WHERE day BETWEEN ? AND ? ORDER BY day DESC`, from, to)
 // QueryLogs 按时间范围取日志，时间升序返回，最多 limit 条（取最新）。
 func (d *DB) QueryLogs(fromTs, toTs int64, limit int) []RequestLog {
 	out := []RequestLog{}
-	rs, err := d.db.Query(`SELECT ts,key_note,model,provider,up_model,up_key,status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final
+	rs, err := d.db.Query(`SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final
 FROM request_logs WHERE ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT ?`, fromTs, toTs, limit)
 	if err != nil {
-		log.Printf("[db] 查日志失败: %v", err)
+		logWarn("[db] 查日志失败", "err", err)
 		return out
 	}
 	defer rs.Close()
@@ -276,7 +382,7 @@ FROM request_logs WHERE ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT ?`, fromTs, to
 		var r RequestLog
 		var stream int
 		var fin int
-		if err := rs.Scan(&r.Time, &r.KeyNote, &r.Model, &r.Provider, &r.UpModel, &r.UpKey, &r.Status, &r.Latency, &stream, &r.PromptTok, &r.ComplTok, &r.CachedTok, &r.Error, &r.Debug, &r.TTFT, &r.ReqID, &fin); err == nil {
+		if err := rs.Scan(&r.Time, &r.KeyNote, &r.Model, &r.Provider, &r.UpModel, &r.UpKey, &r.Status, &r.HTTPStatus, &r.Latency, &stream, &r.PromptTok, &r.ComplTok, &r.CachedTok, &r.Error, &r.Debug, &r.TTFT, &r.ReqID, &fin); err == nil {
 			r.Stream = stream == 1
 			r.Final = fin == 1
 			out = append(out, r)
@@ -291,13 +397,13 @@ FROM request_logs WHERE ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT ?`, fromTs, to
 
 // QueryLogsRecent 取最新 limit 条日志（新→旧），供「日志」页使用。
 func (d *DB) QueryLogsRecent(limit int) []RequestLog {
-	return d.queryLogsOrdered(`SELECT ts,key_note,model,provider,up_model,up_key,status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final
+	return d.queryLogsOrdered(`SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final
 FROM request_logs ORDER BY ts DESC, id DESC LIMIT ?`, limit)
 }
 
 // QueryLogsPaged 分页取日志（新→旧）：limit 每页条数，offset 偏移。
 func (d *DB) QueryLogsPaged(limit, offset int) []RequestLog {
-	return d.queryLogsOrdered(`SELECT ts,key_note,model,provider,up_model,up_key,status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final
+	return d.queryLogsOrdered(`SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final
 FROM request_logs ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`, limit, offset)
 }
 
@@ -310,11 +416,126 @@ func (d *DB) CountLogs() int64 {
 	return n
 }
 
+// LogFilter 日志查询筛选条件（零值 = 不过滤）。
+type LogFilter struct {
+	Model      string // 精确匹配平台模型名
+	ProviderID string // 精确匹配供应商 ID
+	Status     int    // -1=全部；0=成功、1=上游失败、2=客户端中断
+	FromTs     int64  // 起始时间（含）
+	ToTs       int64  // 结束时间（含）
+	Keyword    string // 错误/密钥备注模糊匹配
+	UpKey      string // 精确匹配上游密钥（按 key 统计用）
+}
+
+// buildWhere 生成 WHERE 子句与参数。
+func (f LogFilter) buildWhere() (string, []any) {
+	var conds []string
+	var args []any
+	if f.Model != "" {
+		conds = append(conds, "model = ?")
+		args = append(args, f.Model)
+	}
+	if f.ProviderID != "" {
+		conds = append(conds, "provider_id = ?")
+		args = append(args, f.ProviderID)
+	}
+	if f.Status >= 0 {
+		conds = append(conds, "status = ?")
+		args = append(args, f.Status)
+	}
+	if f.FromTs > 0 {
+		conds = append(conds, "ts >= ?")
+		args = append(args, f.FromTs)
+	}
+	if f.ToTs > 0 {
+		conds = append(conds, "ts <= ?")
+		args = append(args, f.ToTs)
+	}
+	if f.Keyword != "" {
+		conds = append(conds, "(error LIKE ? OR key_note LIKE ? OR model LIKE ?)")
+		kw := "%" + f.Keyword + "%"
+		args = append(args, kw, kw, kw)
+	}
+	if f.UpKey != "" {
+		// 日志里存的是掩码（sk-xxxx...yyyy）；调用方可能传入完整密钥，
+		// 这里统一归一化为掩码，两种写法都能查。
+		conds = append(conds, "up_key = ?")
+		args = append(args, MaskKey(f.UpKey))
+	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// QueryLogsFiltered 按筛选条件分页取日志（新→旧）。
+func (d *DB) QueryLogsFiltered(f LogFilter, limit, offset int) []RequestLog {
+	where, args := f.buildWhere()
+	q := `SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final
+FROM request_logs` + where + ` ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+	return d.queryLogsOrdered(q, args...)
+}
+
+// CountLogsFiltered 按筛选条件统计总数（与 QueryLogsFiltered 同一条件）。
+func (d *DB) CountLogsFiltered(f LogFilter) int64 {
+	where, args := f.buildWhere()
+	var n int64
+	if err := d.db.QueryRow(`SELECT COUNT(*) FROM request_logs`+where, args...).Scan(&n); err != nil {
+		logWarn("[db] 筛选计数失败", "err", err)
+		return 0
+	}
+	return n
+}
+
+// LogCountsByUpKey 按上游密钥聚合近 sinceTs 的调用数（成功/失败/全部），供密钥池统计。
+func (d *DB) LogCountsByUpKey(providerID string, sinceTs int64) map[string][3]int64 {
+	out := map[string][3]int64{}
+	rs, err := d.db.Query(`SELECT up_key,
+  COUNT(*),
+  SUM(CASE WHEN status=0 THEN 1 ELSE 0 END),
+  SUM(CASE WHEN status=1 THEN 1 ELSE 0 END)
+FROM request_logs WHERE provider_id = ? AND ts >= ? GROUP BY up_key`, providerID, sinceTs)
+	if err != nil {
+		logWarn("[db] 密钥统计失败", "err", err)
+		return out
+	}
+	defer rs.Close()
+	for rs.Next() {
+		var k string
+		var all, ok, bad int64
+		if err := rs.Scan(&k, &all, &ok, &bad); err == nil {
+			out[k] = [3]int64{all, ok, bad}
+		}
+	}
+	return out
+}
+
+// MemberHits 按上游模型聚合近 sinceTs 的命中次数与失败数（成员级健康用）。
+func (d *DB) MemberHits(providerID string, sinceTs int64) map[string][2]int64 {
+	out := map[string][2]int64{}
+	rs, err := d.db.Query(`SELECT up_model, COUNT(*), SUM(CASE WHEN status=1 THEN 1 ELSE 0 END)
+FROM request_logs WHERE provider_id = ? AND ts >= ? GROUP BY up_model`, providerID, sinceTs)
+	if err != nil {
+		logWarn("[db] 成员统计失败", "err", err)
+		return out
+	}
+	defer rs.Close()
+	for rs.Next() {
+		var m string
+		var all, bad int64
+		if err := rs.Scan(&m, &all, &bad); err == nil {
+			out[m] = [2]int64{all, bad}
+		}
+	}
+	return out
+}
+
 func (d *DB) queryLogsOrdered(query string, args ...any) []RequestLog {
 	out := []RequestLog{}
 	rs, err := d.db.Query(query, args...)
 	if err != nil {
-		log.Printf("[db] 查日志失败: %v", err)
+		logWarn("[db] 查日志失败", "err", err)
 		return out
 	}
 	defer rs.Close()
@@ -322,7 +543,7 @@ func (d *DB) queryLogsOrdered(query string, args ...any) []RequestLog {
 		var r RequestLog
 		var stream int
 		var fin int
-		if err := rs.Scan(&r.Time, &r.KeyNote, &r.Model, &r.Provider, &r.UpModel, &r.UpKey, &r.Status, &r.Latency, &stream, &r.PromptTok, &r.ComplTok, &r.CachedTok, &r.Error, &r.Debug, &r.TTFT, &r.ReqID, &fin); err == nil {
+		if err := rs.Scan(&r.Time, &r.KeyNote, &r.Model, &r.Provider, &r.UpModel, &r.UpKey, &r.Status, &r.HTTPStatus, &r.Latency, &stream, &r.PromptTok, &r.ComplTok, &r.CachedTok, &r.Error, &r.Debug, &r.TTFT, &r.ReqID, &fin); err == nil {
 			r.Stream = stream == 1
 			r.Final = fin == 1
 			out = append(out, r)
@@ -335,11 +556,11 @@ func (d *DB) queryLogsOrdered(query string, args ...any) []RequestLog {
 func (d *DB) Cleanup(logDays, statDays int) {
 	cutoff := time.Now().AddDate(0, 0, -logDays).Unix()
 	if _, err := d.db.Exec(`DELETE FROM request_logs WHERE ts < ?`, cutoff); err != nil {
-		log.Printf("[db] 清理日志失败: %v", err)
+		logWarn("[db] 清理日志失败", "err", err)
 	}
 	dayCutoff := time.Now().AddDate(0, 0, -statDays).Format("2006-01-02")
 	if _, err := d.db.Exec(`DELETE FROM daily_stats WHERE day < ?`, dayCutoff); err != nil {
-		log.Printf("[db] 清理统计失败: %v", err)
+		logWarn("[db] 清理统计失败", "err", err)
 	}
 }
 
@@ -363,7 +584,7 @@ func (d *DB) MigrateJSONL(dataDir string) {
 		}
 	}
 	if err := os.Rename(path, path+".imported"); err == nil {
-		log.Printf("[db] 已迁移 requests.jsonl %d 条入 SQLite", n)
+		logInfo("[db] 已迁移 requests.jsonl 入 SQLite", "rows", n)
 	}
 }
 
@@ -374,11 +595,11 @@ func (d *DB) ImportStats(stats []DailyStat) {
 (day,provider_id,model,requests,errors,prompt_tok,compl_tok,cached_tok,latency_sum) VALUES(?,?,?,?,?,?,?,?,?)`,
 			s.Day, s.ProviderID, s.Model, s.Requests, s.Errors, s.PromptTok, s.ComplTok, s.CachedTok, s.LatencySum)
 		if err != nil {
-			log.Printf("[db] 导入历史统计失败: %v", err)
+			logWarn("[db] 导入历史统计失败", "err", err)
 		}
 	}
 	if len(stats) > 0 {
-		log.Printf("[db] 已迁移配置内每日统计 %d 条入 SQLite", len(stats))
+		logInfo("[db] 已迁移配置内每日统计入 SQLite", "rows", len(stats))
 	}
 }
 

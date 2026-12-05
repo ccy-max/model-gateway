@@ -34,6 +34,7 @@ func env(k, def string) string {
 }
 
 func main() {
+	gateway.InitLogger() // 按 LOG_LEVEL 初始化结构化日志
 	port := env("GW_PORT", "8080")
 	host := env("GW_HOST", "0.0.0.0")
 	dataPath := env("GW_DATA_PATH", "/app/data/data.json")
