@@ -8,11 +8,10 @@ import (
 	"time"
 )
 
-// QuotaManager 客户端 API 密钥的配额与限流运行态（v0.17）。
+// QuotaManager 客户端 API 密钥的 token 配额与限流运行态。
 //
 // 口径：
 //   - token 配额 = 输入 tokens + 输出 tokens（业务请求口径，仅统计 final=1 的日志）
-//   - 费用配额 = cost_micros（微美元）
 //   - 日/月边界按进程本地时区（容器已设 TZ=Asia/Shanghai）
 //   - 用量首次使用或跨日/跨月时从 SQLite request_logs（final=1）回填，
 //     因此重启不丢；请求完成时累加到内存
@@ -25,15 +24,14 @@ type QuotaManager struct {
 }
 
 type keyUsageState struct {
-	day, month         string
-	dayTok, monthTok   int64
-	dayCost, monthCost int64
+	day, month       string
+	dayTok, monthTok int64
 }
 
 // quotaDenial 配额/限流校验未通过时的拒绝信息。
 type quotaDenial struct {
 	Status     int    // HTTP 状态码：401（过期）/ 429（超配额或限流）
-	Code       string // 错误类型：key_expired / daily_token_limit / ...
+	Code       string // 错误类型：key_expired / daily_token_limit / monthly_token_limit / rate_limited
 	Message    string
 	RetryAfter int // 建议重试等待秒数（0=不设置该响应头）
 }
@@ -67,7 +65,7 @@ func nextMonthStart(now time.Time) time.Time {
 	return time.Date(y, m+1, 1, 0, 0, 0, 0, now.Location())
 }
 
-// loadUsage 从 request_logs 聚合某密钥当月/当日用量（final=1 业务请求口径）。
+// loadUsage 从 request_logs 聚合某密钥当月/当日 token 用量（final=1 业务请求口径）。
 func (q *QuotaManager) loadUsage(mask, day, month string, now time.Time) *keyUsageState {
 	st := &keyUsageState{day: day, month: month}
 	if q.db == nil || mask == "" {
@@ -77,12 +75,10 @@ func (q *QuotaManager) loadUsage(mask, day, month string, now time.Time) *keyUsa
 	monthStart := startOfMonth(now).Unix()
 	row := q.db.db.QueryRow(`SELECT
   COALESCE(SUM(CASE WHEN ts>=? THEN prompt_tokens+completion_tokens ELSE 0 END),0),
-  COALESCE(SUM(prompt_tokens+completion_tokens),0),
-  COALESCE(SUM(CASE WHEN ts>=? THEN cost_micros ELSE 0 END),0),
-  COALESCE(SUM(cost_micros),0)
+  COALESCE(SUM(prompt_tokens+completion_tokens),0)
 FROM request_logs WHERE final=1 AND client_key=? AND ts>=?`,
-		dayStart, dayStart, mask, monthStart)
-	_ = row.Scan(&st.dayTok, &st.monthTok, &st.dayCost, &st.monthCost)
+		dayStart, mask, monthStart)
+	_ = row.Scan(&st.dayTok, &st.monthTok)
 	return st
 }
 
@@ -94,7 +90,7 @@ func retryAfterSeconds(until, now time.Time) int {
 	return d
 }
 
-// Check 校验密钥是否过期、是否超出日/月配额与速率限制。
+// Check 校验密钥是否过期、是否超出日/月 token 配额与速率限制。
 // 通过返回 nil（不修改用量）；限速时间戳由 RecordRequest 记录。
 func (q *QuotaManager) Check(k APIKey, now time.Time) *quotaDenial {
 	if k.ExpiresAt > 0 && now.Unix() >= k.ExpiresAt {
@@ -102,7 +98,6 @@ func (q *QuotaManager) Check(k APIKey, now time.Time) *quotaDenial {
 	}
 	// 无任何配额/限流配置的密钥：不需要查库或占用内存
 	hasQuota := k.DailyTokenLimit > 0 || k.MonthlyTokenLimit > 0 ||
-		k.DailyCostMicros > 0 || k.MonthlyCostMicros > 0 ||
 		(k.RateLimit > 0 && k.RateWindowSec > 0)
 	if !hasQuota {
 		return nil
@@ -117,7 +112,6 @@ func (q *QuotaManager) Check(k APIKey, now time.Time) *quotaDenial {
 		q.usage[mask] = st
 	}
 	dayTok, monthTok := st.dayTok, st.monthTok
-	dayCost, monthCost := st.dayCost, st.monthCost
 	// 速率限制：滑动窗口清理 + 判定
 	if k.RateLimit > 0 && k.RateWindowSec > 0 {
 		cutoff := now.Add(-time.Duration(k.RateWindowSec) * time.Second)
@@ -159,24 +153,6 @@ func (q *QuotaManager) Check(k APIKey, now time.Time) *quotaDenial {
 				monthTok, k.MonthlyTokenLimit, until.Format("2006-01-02 15:04:05"), wait),
 		}
 	}
-	if k.DailyCostMicros > 0 && dayCost >= k.DailyCostMicros {
-		until := nextDayStart(now)
-		wait := retryAfterSeconds(until, now)
-		return &quotaDenial{
-			Status: http.StatusTooManyRequests, Code: "daily_cost_limit", RetryAfter: wait,
-			Message: fmt.Sprintf("今日费用配额已用完（$%.6f/$%.6f），%s 重置（约 %d 秒后）",
-				float64(dayCost)/1e6, float64(k.DailyCostMicros)/1e6, until.Format("2006-01-02 15:04:05"), wait),
-		}
-	}
-	if k.MonthlyCostMicros > 0 && monthCost >= k.MonthlyCostMicros {
-		until := nextMonthStart(now)
-		wait := retryAfterSeconds(until, now)
-		return &quotaDenial{
-			Status: http.StatusTooManyRequests, Code: "monthly_cost_limit", RetryAfter: wait,
-			Message: fmt.Sprintf("本月费用配额已用完（$%.6f/$%.6f），%s 重置（约 %d 秒后）",
-				float64(monthCost)/1e6, float64(k.MonthlyCostMicros)/1e6, until.Format("2006-01-02 15:04:05"), wait),
-		}
-	}
 	return nil
 }
 
@@ -190,9 +166,9 @@ func (q *QuotaManager) RecordRequest(k APIKey, now time.Time) {
 	q.mu.Unlock()
 }
 
-// AddUsage 业务请求完成时累加用量（仅 final=1 的成功/收尾请求调用）。
+// AddUsage 业务请求完成时累加 token 用量（仅 final=1 的成功/收尾请求调用）。
 // key 为客户端密钥掩码（与日志 client_key 一致）。
-func (q *QuotaManager) AddUsage(key string, prompt, compl, cost int64, now time.Time) {
+func (q *QuotaManager) AddUsage(key string, prompt, compl int64, now time.Time) {
 	if key == "" {
 		return
 	}
@@ -210,11 +186,6 @@ func (q *QuotaManager) AddUsage(key string, prompt, compl, cost int64, now time.
 	if compl < 0 {
 		compl = 0
 	}
-	if cost < 0 {
-		cost = 0
-	}
 	st.dayTok += prompt + compl
 	st.monthTok += prompt + compl
-	st.dayCost += cost
-	st.monthCost += cost
 }

@@ -34,8 +34,6 @@ type APIKey struct {
 	// 配额与限流（0 = 不限/不启用）：
 	DailyTokenLimit   int64 `json:"daily_token_limit,omitempty"`    // 每日 token 上限（输入+输出）
 	MonthlyTokenLimit int64 `json:"monthly_token_limit,omitempty"`  // 每月 token 上限（输入+输出）
-	DailyCostMicros   int64 `json:"daily_cost_micros,omitempty"`    // 每日费用上限（微美元）
-	MonthlyCostMicros int64 `json:"monthly_cost_micros,omitempty"`  // 每月费用上限（微美元）
 	RateLimit         int   `json:"rate_limit,omitempty"`           // 时间窗内最多请求数（0=不限）
 	RateWindowSec     int   `json:"rate_window_sec,omitempty"`      // 时间窗长度（秒）；RateLimit>0 且本项<=0 时默认 60
 	ExpiresAt         int64 `json:"expires_at,omitempty"`           // 过期时间（Unix 秒，0=不过期）
@@ -48,12 +46,6 @@ func normalizeAPIKeyQuota(k *APIKey) {
 	}
 	if k.MonthlyTokenLimit < 0 {
 		k.MonthlyTokenLimit = 0
-	}
-	if k.DailyCostMicros < 0 {
-		k.DailyCostMicros = 0
-	}
-	if k.MonthlyCostMicros < 0 {
-		k.MonthlyCostMicros = 0
 	}
 	if k.RateLimit < 0 {
 		k.RateLimit = 0
@@ -149,14 +141,6 @@ func MaskKey(k string) string {
 	return k[:8] + "..." + k[len(k)-4:]
 }
 
-// Pricing 模型定价（单位：微美元 / 百万 tokens，1 美元 = 1_000_000 微美元）。
-// 0 表示未配置该项；缓存输入价未配置时按输入价计。
-type Pricing struct {
-	InputPrice       int64 `json:"input_price,omitempty"`
-	OutputPrice      int64 `json:"output_price,omitempty"`
-	CachedInputPrice int64 `json:"cached_input_price,omitempty"`
-}
-
 // ProviderModel 供应商侧的具体模型（可被平台模型引用为成员）。
 type ProviderModel struct {
 	ID         string   `json:"id"`
@@ -165,7 +149,6 @@ type ProviderModel struct {
 	Caps       []string `json:"caps,omitempty"`
 	Note       string   `json:"note,omitempty"`
 	Enabled    bool     `json:"enabled"`
-	Pricing    *Pricing `json:"pricing,omitempty"` // 可选：模型定价，用于费用统计与配额
 }
 
 // Member 平台模型成员：引用一个供应商模型并声明权重/优先级。
@@ -221,7 +204,6 @@ type DailyStat struct {
 	CachedTok  int64  `json:"cached_tokens,omitempty"` // 输入侧缓存命中 tokens
 	CReq       int64  `json:"client_requests,omitempty"` // 业务请求数（一次客户端请求只计 1，attempt 级见 requests）
 	CFail      int64  `json:"client_errors,omitempty"`   // 业务失败数（该客户端请求最终失败才计 1）
-	CostMicros int64  `json:"cost_micros,omitempty"`     // 费用合计（微美元）
 	LatencySum int64  `json:"latency_ms_sum"`
 	TTFTSum    int64  `json:"ttft_ms_sum,omitempty"` // 流式首字时间累计（非流式/失败为 0）
 	TTFTN      int64  `json:"ttft_n,omitempty"`      // 有首字记录的请求数（仅流式），用于平均
@@ -234,7 +216,6 @@ type RequestLog struct {
 	Final      bool   `json:"final,omitempty"`   // 该次尝试是否为业务请求的最后一次（成功或最终失败）
 	KeyNote    string `json:"key_note,omitempty"`
 	ClientKey  string `json:"client_key,omitempty"` // 调用方客户端密钥掩码（配额/筛选归属）
-	CostMicros int64  `json:"cost_micros,omitempty"` // 本次尝试费用（微美元）
 	Model      string `json:"model"`
 	Provider   string `json:"provider,omitempty"`
 	ProviderID string `json:"provider_id,omitempty"`

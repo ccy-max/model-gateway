@@ -190,18 +190,16 @@ async function loadStats(){
     card('输入 tokens',fmtNum(t.prompt_tokens),'原「提示 tokens」',t.prompt_tokens)+
     card('输出 tokens',fmtNum(t.completion_tokens),'原「补全 tokens」',t.completion_tokens)+
     card('总 tokens',fmtNum(t.total_tokens!=null?t.total_tokens:(t.prompt_tokens+t.completion_tokens)),'输入 + 输出',t.total_tokens!=null?t.total_tokens:(t.prompt_tokens+t.completion_tokens))+
-    card('平均缓存率',cacheRate,'缓存命中 '+fmtNum(t.cached_tokens||0)+' / 输入 '+fmtNum(t.prompt_tokens))+
-    card('费用 (USD)',PURE.fmtUSD(t.cost_micros||0),'按模型定价累计（未定价记 0）');
+    card('平均缓存率',cacheRate,'缓存命中 '+fmtNum(t.cached_tokens||0)+' / 输入 '+fmtNum(t.prompt_tokens));
   document.querySelector('#statTable tbody').innerHTML=(s.rows||[]).sort((a,b)=>a.day<b.day?1:-1).map(r=>`<tr>
     <td class="muted-xs">${esc(r.day)}</td><td>${esc(r.provider_id)}</td><td>${esc(r.model)}</td>
     <td title="${r.client_requests!=null?'尝试 '+r.requests+' 次（含密钥轮换与失败重试）':'历史数据：按尝试次数显示（共 '+r.requests+' 次）'}">${r.client_requests!=null?r.client_requests:r.requests}</td>
     <td title="尝试级错误 ${r.errors} 次">${(r.client_errors!=null?r.client_errors:r.errors)?`<span class="badge badge-err">${r.client_errors!=null?r.client_errors:r.errors}</span>`:'<span class="badge badge-ok">0</span>'}</td>
     <td title="${r.prompt_tokens}">${fmtNum(r.prompt_tokens)}</td><td title="${r.completion_tokens}">${fmtNum(r.completion_tokens)}</td><td title="${r.cached_tokens||0}">${fmtNum(r.cached_tokens||0)}</td>
-    <td class="price-tag" title="${r.cost_micros||0} micro USD">${PURE.fmtUSD(r.cost_micros||0)}</td>
     <td>${r.requests?Math.round(r.latency_ms_sum/r.requests)+' ms':'-'}</td>
     <td>${avgTTFT(r.ttft_ms_sum,r.ttft_n)}</td>
     <td title="解码耗时 = 累计耗时 ${((r.latency_ms_sum||0)/1000).toFixed(1)}s − 首字 ${((r.ttft_ms_sum||0)/1000).toFixed(1)}s">${decodeSpeed(r.completion_tokens,r.latency_ms_sum,r.ttft_ms_sum)}</td></tr>`).join('')
-    ||'<tr><td colspan="12"><div class="empty">该范围内暂无请求</div></td></tr>';
+    ||'<tr><td colspan="11"><div class="empty">该范围内暂无请求</div></td></tr>';
   const statLogs=(s.logs||[]).slice().reverse();
   window.STATLOGS=statLogs;
   document.querySelector('#logTable tbody').innerHTML=statLogs.map(l=>`<tr>
@@ -532,42 +530,9 @@ async function showPModels(id){
       <span class="nm">${esc(m.model)}</span>
       <span class="muted-xs">${(m.caps||[]).map(c=>CAP_LABEL[c]||c).join(' / ')}</span>
       <span class="muted-xs" style="margin-left:6px">${(m.used_by||[]).length?'用于：'+esc(m.used_by.join('、')):'未被引用'}</span>
-      <span class="caps">
-        <button class="btn btn-outline btn-sm btn-icon" title="设置定价（USD / 百万 tokens）" onclick="openPricingModal('${esc(m.id)}')"><span class="ic">${ICONS.pencil}</span></button>
-        <button class="btn btn-danger btn-sm btn-icon" title="删除" onclick="delPModel('${m.id}')"><span class="ic">${ICONS.trash}</span></button>
-      </span>
+      <span class="caps"><button class="btn btn-danger btn-sm btn-icon" title="删除" onclick="delPModel('${m.id}')"><span class="ic">${ICONS.trash}</span></button></span>
     </div>`).join('')||'<div style="padding:14px" class="muted-xs">尚未导入模型，请先「获取模型列表」</div>';
   openModal('mPModels');
-}
-async function openPricingModal(id){
-  const list=await api('/admin/api/providers/'+(CUR_PM_PROV||'')+'/models');
-  const m=list.find(x=>x.id===id);
-  if(!m)return toast('模型不存在',true);
-  const p=m.pricing||{};
-  const html=`<p class="muted-xs" style="margin:0 0 12px">定价单位：<b>美元 / 百万 tokens</b>，留空或 0 = 未定价（费用记 0）。缓存输入价留空则按输入价计。</p>
-    <div class="grid" style="grid-template-columns:1fr 1fr;gap:0 12px">
-      <div class="form-row"><label class="label">模型</label><input class="input" value="${esc(m.model)}" disabled></div>
-      <div class="form-row"><label class="label">缓存输入价 (USD/M)</label><input id="fPriceCached" class="input input-sm" type="number" min="0" step="0.0001" value="${esc(PURE.microsToPrice(p.cached_input_price))}"></div>
-      <div class="form-row"><label class="label">输入价 (USD/M)</label><input id="fPriceInput" class="input input-sm" type="number" min="0" step="0.0001" value="${esc(PURE.microsToPrice(p.input_price))}"></div>
-      <div class="form-row"><label class="label">输出价 (USD/M)</label><input id="fPriceOutput" class="input input-sm" type="number" min="0" step="0.0001" value="${esc(PURE.microsToPrice(p.output_price))}"></div>
-    </div>
-    <div class="modal-foot">
-      <button class="btn btn-secondary btn-sm" onclick="closeModal('mGeneric')">取消</button>
-      <button class="btn btn-sm" onclick="savePricing('${esc(m.id)}')">保存定价</button>
-    </div>`;
-  showGenericModal(html);
-}
-async function savePricing(id){
-  const body={pricing:{
-    input_price:PURE.priceToMicros(document.getElementById('fPriceInput').value),
-    output_price:PURE.priceToMicros(document.getElementById('fPriceOutput').value),
-    cached_input_price:PURE.priceToMicros(document.getElementById('fPriceCached').value),
-  }};
-  try{
-    await api('/admin/api/provider-models/'+id,{method:'PUT',body:JSON.stringify(body)});
-    closeModal('mGeneric');toast('定价已保存');
-    if(CUR_PM_PROV)showPModels(CUR_PM_PROV);
-  }catch(e){toast(e.message,true)}
 }
 async function togglePModel(id,en){
   try{await api('/admin/api/provider-models/'+id,{method:'PUT',body:JSON.stringify({enabled:en})});if(CUR_PM_PROV)showPModels(CUR_PM_PROV)}catch(e){toast(e.message,true)}
@@ -806,18 +771,14 @@ async function loadKeys(){
     const models=(k.models&&k.models.length)?k.models.map(m=>`<span class="badge badge-muted">${esc(m)}</span>`).join(' '):'<span class="muted-xs">不限（全部）</span>';
     const uT=k.usage_today||{}, uM=k.usage_month||{};
     const pTok=PURE.quotaProgress(uT.tokens||0,k.daily_token_limit);
-    const pCost=PURE.quotaProgress(uT.cost_micros||0,k.daily_cost_micros);
     const pMTok=PURE.quotaProgress(uM.tokens||0,k.monthly_token_limit);
-    const pMCost=PURE.quotaProgress(uM.cost_micros||0,k.monthly_cost_micros);
     const bar=(p,label,val)=>`<div class="quota-bar ${p.cls}" title="${esc(label)}：${esc(val)}（${p.text}）"><i style="width:${Math.min(100,p.pct)}%"></i></div>`;
     const badge=(p,label)=>p.cls==='quota-full'||p.cls==='quota-warn'?`<span class="badge ${p.cls==='quota-full'?'badge-err':'badge-warn'}">${label} ${p.text}</span>`:'';
-    const quotas=[badge(pTok,'日token'),badge(pCost,'日费用'),badge(pMTok,'月token'),badge(pMCost,'月费用')].filter(Boolean).join(' ');
-    const usage=`<div class="muted-xs">今日 ${uT.requests||0} 次 · ${fmtNum(uT.tokens||0)} tok · ${PURE.fmtUSD(uT.cost_micros||0)}</div>
-      <div class="muted-xs">本月 ${uM.requests||0} 次 · ${fmtNum(uM.tokens||0)} tok · ${PURE.fmtUSD(uM.cost_micros||0)}</div>
+    const quotas=[badge(pTok,'日token'),badge(pMTok,'月token')].filter(Boolean).join(' ');
+    const usage=`<div class="muted-xs">今日 ${uT.requests||0} 次 · ${fmtNum(uT.tokens||0)} tok</div>
+      <div class="muted-xs">本月 ${uM.requests||0} 次 · ${fmtNum(uM.tokens||0)} tok</div>
       ${bar(pTok,'今日 token 配额',fmtNum(uT.tokens||0))}
-      ${bar(pCost,'今日费用配额',PURE.fmtUSD(uT.cost_micros||0))}
       ${bar(pMTok,'本月 token 配额',fmtNum(uM.tokens||0))}
-      ${bar(pMCost,'本月费用配额',PURE.fmtUSD(uM.cost_micros||0))}
       ${quotas?`<div style="margin-top:4px">${quotas}</div>`:''}
       ${k.expires_at?`<div class="muted-xs">到期 ${fmtTime(k.expires_at)}</div>`:''}
       ${k.rate_limit?`<div class="muted-xs">限速 ${k.rate_limit} 次 / ${k.rate_window_sec||60}s</div>`:''}`;
@@ -868,8 +829,6 @@ async function openKeyModal(key){
   document.getElementById('fApiKeyExpires').value=keyExpiryToInput(k&&k.expires_at);
   document.getElementById('fApiKeyDayTok').value=(k&&k.daily_token_limit)||0;
   document.getElementById('fApiKeyMonthTok').value=(k&&k.monthly_token_limit)||0;
-  document.getElementById('fApiKeyDayCost').value=PURE.microsToPrice(k&&k.daily_cost_micros);
-  document.getElementById('fApiKeyMonthCost').value=PURE.microsToPrice(k&&k.monthly_cost_micros);
   document.getElementById('fApiKeyRate').value=(k&&k.rate_limit)||0;
   document.getElementById('fApiKeyRateWin').value=(k&&k.rate_window_sec)||60;
   document.getElementById('fApiKeyModels').innerHTML=names.map(n=>`
@@ -902,8 +861,6 @@ async function saveApiKey(){
     note, models,
     daily_token_limit:num('fApiKeyDayTok'),
     monthly_token_limit:num('fApiKeyMonthTok'),
-    daily_cost_micros:PURE.priceToMicros(document.getElementById('fApiKeyDayCost').value),
-    monthly_cost_micros:PURE.priceToMicros(document.getElementById('fApiKeyMonthCost').value),
     rate_limit:num('fApiKeyRate'),
     rate_window_sec:num('fApiKeyRateWin'),
     expires_at:ex?Math.floor(new Date(ex).getTime()/1000):0,
@@ -1254,7 +1211,7 @@ function showLogDetail(rowsName,i){
   if(httpStatus!=null)sum+='<span class="badge '+(httpStatus>=400?'badge-err':'badge-ok')+'">HTTP '+httpStatus+'</span>';
   sum+='<span class="muted-xs">'+esc(l.provider||'-')+' · '+esc(l.upstream_model||l.model||'')+'</span></div>';
   if(l.error)sum+='<div style="margin-top:8px;font-weight:500">'+esc(l.error)+'</div>';
-  sum+='<div class="muted-xs" style="margin-top:6px">耗时 '+l.latency_ms+' ms · 首字 '+(l.ttft_ms?l.ttft_ms+' ms':'-')+' · tokens '+(l.prompt_tokens||0)+' / '+(l.completion_tokens||0)+' · 费用 '+PURE.fmtUSD(l.cost_micros||0)+'</div>';
+  sum+='<div class="muted-xs" style="margin-top:6px">耗时 '+l.latency_ms+' ms · 首字 '+(l.ttft_ms?l.ttft_ms+' ms':'-')+' · tokens '+(l.prompt_tokens||0)+' / '+(l.completion_tokens||0)+'</div>';
   sum+='</div>';
   document.getElementById('logDetailSummary').innerHTML=sum;
 

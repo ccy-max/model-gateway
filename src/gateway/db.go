@@ -70,7 +70,6 @@ CREATE TABLE IF NOT EXISTS request_logs (
 	prompt_tokens INTEGER DEFAULT 0,
 	completion_tokens INTEGER DEFAULT 0,
 	cached_tokens INTEGER DEFAULT 0,
-	cost_micros INTEGER DEFAULT 0,
 	req_id TEXT DEFAULT '',
 	final INTEGER DEFAULT 0,
 	error TEXT DEFAULT ''
@@ -85,7 +84,6 @@ CREATE TABLE IF NOT EXISTS daily_stats (
 	prompt_tok INTEGER DEFAULT 0,
 	compl_tok INTEGER DEFAULT 0,
 	cached_tok INTEGER DEFAULT 0,
-	cost_micros INTEGER DEFAULT 0,
 	latency_sum INTEGER DEFAULT 0,
 	ttft_sum INTEGER DEFAULT 0,
 	ttft_n INTEGER DEFAULT 0,
@@ -111,8 +109,6 @@ CREATE TABLE IF NOT EXISTS daily_stats (
 		"ALTER TABLE daily_stats ADD COLUMN creq INTEGER DEFAULT 0",
 		"ALTER TABLE daily_stats ADD COLUMN cfail INTEGER DEFAULT 0",
 		"ALTER TABLE request_logs ADD COLUMN client_key TEXT DEFAULT ''",
-		"ALTER TABLE request_logs ADD COLUMN cost_micros INTEGER DEFAULT 0",
-		"ALTER TABLE daily_stats ADD COLUMN cost_micros INTEGER DEFAULT 0",
 	} {
 		if _, err := d.db.Exec(alter); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -237,10 +233,10 @@ func (d *DB) RebuildStatsFromLogs() {
 		logWarn("[db] 重算统计-清理旧聚合失败", "err", err)
 		return
 	}
-	if _, err := d.db.Exec(`INSERT INTO daily_stats (day,provider_id,model,requests,errors,prompt_tok,compl_tok,cached_tok,cost_micros,latency_sum,ttft_sum,ttft_n,creq,cfail)
+	if _, err := d.db.Exec(`INSERT INTO daily_stats (day,provider_id,model,requests,errors,prompt_tok,compl_tok,cached_tok,latency_sum,ttft_sum,ttft_n,creq,cfail)
 SELECT date(ts,'unixepoch','localtime') AS day, provider_id, model,
        COUNT(*), SUM(CASE WHEN status=1 THEN 1 ELSE 0 END),
-       SUM(prompt_tokens), SUM(completion_tokens), SUM(cached_tokens), SUM(cost_micros), SUM(latency_ms), SUM(ttft_ms),
+       SUM(prompt_tokens), SUM(completion_tokens), SUM(cached_tokens), SUM(latency_ms), SUM(ttft_ms),
        SUM(CASE WHEN ttft_ms>0 THEN 1 ELSE 0 END),
        SUM(CASE WHEN final=1 THEN 1 ELSE 0 END),
        SUM(CASE WHEN final=1 AND status=1 THEN 1 ELSE 0 END)
@@ -262,23 +258,18 @@ func (d *DB) Close() { _ = d.db.Close() }
 // InsertLog 追加一条请求日志。
 func (d *DB) InsertLog(r RequestLog) {
 	_, err := d.db.Exec(`INSERT INTO request_logs
-(ts,key_note,model,provider,provider_id,up_model,up_key,status,http_status,latency_ms,ttft_ms,stream,prompt_tokens,completion_tokens,cached_tokens,req_id,final,error,debug,client_key,cost_micros)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+(ts,key_note,model,provider,provider_id,up_model,up_key,status,http_status,latency_ms,ttft_ms,stream,prompt_tokens,completion_tokens,cached_tokens,req_id,final,error,debug,client_key)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Time, r.KeyNote, r.Model, r.Provider, r.ProviderID, r.UpModel, r.UpKey, r.Status, r.HTTPStatus, r.Latency, r.TTFT,
-		boolToInt(r.Stream), r.PromptTok, r.ComplTok, r.CachedTok, r.ReqID, boolToInt(r.Final), r.Error, r.Debug, r.ClientKey, r.CostMicros)
+		boolToInt(r.Stream), r.PromptTok, r.ComplTok, r.CachedTok, r.ReqID, boolToInt(r.Final), r.Error, r.Debug, r.ClientKey)
 	if err != nil {
 		logWarn("[db] 写请求日志失败", "err", err)
 	}
 }
 
-// UpsertStat 累加一条尝试到每日统计（含失败尝试）。兼容旧调用：费用按 0 计。
-func (d *DB) UpsertStat(day, providerID, model string, isErr bool, prompt, compl, cached, latency, ttft int64, final bool) {
-	d.UpsertStatCost(day, providerID, model, isErr, prompt, compl, cached, 0, latency, ttft, final)
-}
-
-// UpsertStatCost 同 UpsertStat，额外累加费用（微美元）。
+// UpsertStat 累加一条尝试到每日统计（含失败尝试）。
 // 注意列位：requests 插入即记 1（冲突时 +1），errors 按是否失败记 0/1。
-func (d *DB) UpsertStatCost(day, providerID, model string, isErr bool, prompt, compl, cached, cost, latency, ttft int64, final bool) {
+func (d *DB) UpsertStat(day, providerID, model string, isErr bool, prompt, compl, cached, latency, ttft int64, final bool) {
 	creq, cfail := int64(0), int64(0)
 	if final {
 		creq = 1
@@ -287,21 +278,20 @@ func (d *DB) UpsertStatCost(day, providerID, model string, isErr bool, prompt, c
 		}
 	}
 	_, err := d.db.Exec(`INSERT INTO daily_stats
-(day,provider_id,model,requests,errors,prompt_tok,compl_tok,cached_tok,cost_micros,latency_sum,ttft_sum,ttft_n,creq,cfail)
-VALUES(?,?,?,1,?,?,?,?,?,?,?,?,?,?)
+(day,provider_id,model,requests,errors,prompt_tok,compl_tok,cached_tok,latency_sum,ttft_sum,ttft_n,creq,cfail)
+VALUES(?,?,?,1,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(day,provider_id,model) DO UPDATE SET
 	requests=requests+1,
 	errors=errors+excluded.errors,
 	prompt_tok=prompt_tok+excluded.prompt_tok,
 	compl_tok=compl_tok+excluded.compl_tok,
 	cached_tok=cached_tok+excluded.cached_tok,
-	cost_micros=cost_micros+excluded.cost_micros,
 	latency_sum=latency_sum+excluded.latency_sum,
 	ttft_sum=ttft_sum+excluded.ttft_sum,
 	ttft_n=ttft_n+excluded.ttft_n,
 	creq=creq+excluded.creq,
 	cfail=cfail+excluded.cfail`,
-		day, providerID, model, boolToInt(isErr), prompt, compl, cached, cost, latency, ttft, boolToInt(ttft > 0), creq, cfail)
+		day, providerID, model, boolToInt(isErr), prompt, compl, cached, latency, ttft, boolToInt(ttft > 0), creq, cfail)
 	if err != nil {
 		logWarn("[db] 更新每日统计失败", "err", err)
 	}
@@ -360,7 +350,7 @@ WHERE req_id=? ORDER BY id DESC LIMIT 1`, reqID).Scan(&id, &ts, &providerID, &mo
 // QueryStats 按日期范围（闭区间）取明细与汇总。
 func (d *DB) QueryStats(from, to string) (rows []DailyStat, reqs, errs, ptok, ctok, cktok int64) {
 	rows = []DailyStat{}
-	rs, err := d.db.Query(`SELECT day,provider_id,model,requests,errors,prompt_tok,compl_tok,cached_tok,cost_micros,latency_sum,ttft_sum,ttft_n,creq,cfail
+	rs, err := d.db.Query(`SELECT day,provider_id,model,requests,errors,prompt_tok,compl_tok,cached_tok,latency_sum,ttft_sum,ttft_n,creq,cfail
 FROM daily_stats WHERE day BETWEEN ? AND ? ORDER BY day DESC`, from, to)
 	if err != nil {
 		logWarn("[db] 查统计失败", "err", err)
@@ -369,7 +359,7 @@ FROM daily_stats WHERE day BETWEEN ? AND ? ORDER BY day DESC`, from, to)
 	defer rs.Close()
 	for rs.Next() {
 		var s DailyStat
-		if err := rs.Scan(&s.Day, &s.ProviderID, &s.Model, &s.Requests, &s.Errors, &s.PromptTok, &s.ComplTok, &s.CachedTok, &s.CostMicros, &s.LatencySum, &s.TTFTSum, &s.TTFTN, &s.CReq, &s.CFail); err == nil {
+		if err := rs.Scan(&s.Day, &s.ProviderID, &s.Model, &s.Requests, &s.Errors, &s.PromptTok, &s.ComplTok, &s.CachedTok, &s.LatencySum, &s.TTFTSum, &s.TTFTN, &s.CReq, &s.CFail); err == nil {
 			rows = append(rows, s)
 			reqs += s.Requests
 			errs += s.Errors
@@ -384,7 +374,7 @@ FROM daily_stats WHERE day BETWEEN ? AND ? ORDER BY day DESC`, from, to)
 // QueryLogs 按时间范围取日志，时间升序返回，最多 limit 条（取最新）。
 func (d *DB) QueryLogs(fromTs, toTs int64, limit int) []RequestLog {
 	out := []RequestLog{}
-	rs, err := d.db.Query(`SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final,client_key,cost_micros
+	rs, err := d.db.Query(`SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final,client_key
 FROM request_logs WHERE ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT ?`, fromTs, toTs, limit)
 	if err != nil {
 		logWarn("[db] 查日志失败", "err", err)
@@ -395,7 +385,7 @@ FROM request_logs WHERE ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT ?`, fromTs, to
 		var r RequestLog
 		var stream int
 		var fin int
-		if err := rs.Scan(&r.Time, &r.KeyNote, &r.Model, &r.Provider, &r.UpModel, &r.UpKey, &r.Status, &r.HTTPStatus, &r.Latency, &stream, &r.PromptTok, &r.ComplTok, &r.CachedTok, &r.Error, &r.Debug, &r.TTFT, &r.ReqID, &fin, &r.ClientKey, &r.CostMicros); err == nil {
+		if err := rs.Scan(&r.Time, &r.KeyNote, &r.Model, &r.Provider, &r.UpModel, &r.UpKey, &r.Status, &r.HTTPStatus, &r.Latency, &stream, &r.PromptTok, &r.ComplTok, &r.CachedTok, &r.Error, &r.Debug, &r.TTFT, &r.ReqID, &fin, &r.ClientKey); err == nil {
 			r.Stream = stream == 1
 			r.Final = fin == 1
 			out = append(out, r)
@@ -410,13 +400,13 @@ FROM request_logs WHERE ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT ?`, fromTs, to
 
 // QueryLogsRecent 取最新 limit 条日志（新→旧），供「日志」页使用。
 func (d *DB) QueryLogsRecent(limit int) []RequestLog {
-	return d.queryLogsOrdered(`SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final,client_key,cost_micros
+	return d.queryLogsOrdered(`SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final,client_key
 FROM request_logs ORDER BY ts DESC, id DESC LIMIT ?`, limit)
 }
 
 // QueryLogsPaged 分页取日志（新→旧）：limit 每页条数，offset 偏移。
 func (d *DB) QueryLogsPaged(limit, offset int) []RequestLog {
-	return d.queryLogsOrdered(`SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final,client_key,cost_micros
+	return d.queryLogsOrdered(`SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final,client_key
 FROM request_logs ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`, limit, offset)
 }
 
@@ -490,7 +480,7 @@ func (f LogFilter) buildWhere() (string, []any) {
 // QueryLogsFiltered 按筛选条件分页取日志（新→旧）。
 func (d *DB) QueryLogsFiltered(f LogFilter, limit, offset int) []RequestLog {
 	where, args := f.buildWhere()
-	q := `SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final,client_key,cost_micros
+	q := `SELECT ts,key_note,model,provider,up_model,up_key,status,http_status,latency_ms,stream,prompt_tokens,completion_tokens,cached_tokens,error,debug,ttft_ms,req_id,final,client_key
 FROM request_logs` + where + ` ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 	return d.queryLogsOrdered(q, args...)
@@ -552,17 +542,15 @@ FROM request_logs WHERE provider_id = ? AND ts >= ? GROUP BY up_model`, provider
 
 // KeyUsageAgg 客户端密钥用量聚合（业务请求口径 final=1）。
 type KeyUsageAgg struct {
-	Requests   int64 `json:"requests"`
-	Tokens     int64 `json:"tokens"`
-	CostMicros int64 `json:"cost_micros"`
+	Requests int64 `json:"requests"`
+	Tokens   int64 `json:"tokens"`
 }
 
 // ClientKeyUsageSince 按客户端密钥（掩码）聚合 sinceTs 之后的业务请求用量。
 func (d *DB) ClientKeyUsageSince(sinceTs int64) map[string]KeyUsageAgg {
 	out := map[string]KeyUsageAgg{}
 	rs, err := d.db.Query(`SELECT client_key, COUNT(*),
-  COALESCE(SUM(prompt_tokens+completion_tokens),0),
-  COALESCE(SUM(cost_micros),0)
+  COALESCE(SUM(prompt_tokens+completion_tokens),0)
 FROM request_logs WHERE final=1 AND ts>=? AND client_key<>'' GROUP BY client_key`, sinceTs)
 	if err != nil {
 		logWarn("[db] 客户端密钥用量统计失败", "err", err)
@@ -572,7 +560,7 @@ FROM request_logs WHERE final=1 AND ts>=? AND client_key<>'' GROUP BY client_key
 	for rs.Next() {
 		var k string
 		var a KeyUsageAgg
-		if err := rs.Scan(&k, &a.Requests, &a.Tokens, &a.CostMicros); err == nil {
+		if err := rs.Scan(&k, &a.Requests, &a.Tokens); err == nil {
 			out[k] = a
 		}
 	}
@@ -591,7 +579,7 @@ func (d *DB) queryLogsOrdered(query string, args ...any) []RequestLog {
 		var r RequestLog
 		var stream int
 		var fin int
-		if err := rs.Scan(&r.Time, &r.KeyNote, &r.Model, &r.Provider, &r.UpModel, &r.UpKey, &r.Status, &r.HTTPStatus, &r.Latency, &stream, &r.PromptTok, &r.ComplTok, &r.CachedTok, &r.Error, &r.Debug, &r.TTFT, &r.ReqID, &fin, &r.ClientKey, &r.CostMicros); err == nil {
+		if err := rs.Scan(&r.Time, &r.KeyNote, &r.Model, &r.Provider, &r.UpModel, &r.UpKey, &r.Status, &r.HTTPStatus, &r.Latency, &stream, &r.PromptTok, &r.ComplTok, &r.CachedTok, &r.Error, &r.Debug, &r.TTFT, &r.ReqID, &fin, &r.ClientKey); err == nil {
 			r.Stream = stream == 1
 			r.Final = fin == 1
 			out = append(out, r)

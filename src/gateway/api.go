@@ -297,7 +297,7 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, payload ma
 			"该 API Key 无权使用模型: "+modelName)
 		return
 	}
-	// 客户端密钥配额与限流（日/月 token、日/月费用、速率；过期在鉴权时已拦截）
+	// 客户端密钥配额与限流（日/月 token、速率；过期在鉴权时已拦截）
 	if s.quota != nil {
 		now := time.Now()
 		if d := s.quota.Check(key, now); d != nil {
@@ -1445,9 +1445,8 @@ func (s *Server) recordAttemptHTTP(prov Provider, platformName, upModel, keyNote
 	if isErr {
 		status = 1
 	}
-	cost := s.costForAttempt(prov.ID, upModel, prompt, compl, cached)
 	rec := RequestLog{
-		Time: time.Now().Unix(), ReqID: reqID, Final: final, KeyNote: keyNote, ClientKey: clientKey, CostMicros: cost,
+		Time: time.Now().Unix(), ReqID: reqID, Final: final, KeyNote: keyNote, ClientKey: clientKey,
 		Model: platformName,
 		Provider: prov.Name, ProviderID: prov.ID, UpModel: upModel, UpKey: upKey, Status: status,
 		HTTPStatus: httpStatus,
@@ -1458,21 +1457,20 @@ func (s *Server) recordAttemptHTTP(prov Provider, platformName, upModel, keyNote
 	}
 	s.db.InsertLog(rec)
 	if final && s.quota != nil && clientKey != "" {
-		s.quota.AddUsage(clientKey, prompt, compl, cost, time.Now())
+		s.quota.AddUsage(clientKey, prompt, compl, time.Now())
 	}
 	if status == statusCanceled {
 		return
 	}
 	s.metrics.Observe(prov.Name, platformName, isErr, latency, ttft, prompt, compl, cached)
-	s.db.UpsertStatCost(time.Now().Format("2006-01-02"), prov.ID, platformName, isErr, prompt, compl, cached, cost, latency, ttft, final)
+	s.db.UpsertStat(time.Now().Format("2006-01-02"), prov.ID, platformName, isErr, prompt, compl, cached, latency, ttft, final)
 }
 
 // recordAttemptStatus 按显式状态落日志；status=2（客户端断开）只写明细，不进每日统计与指标，
 // 避免把「客户端自己不等了」算成上游故障。
 func (s *Server) recordAttemptStatus(prov Provider, platformName, upModel, keyNote, clientKey, upKey string, stream bool, latency, ttft int64, prompt, compl, cached int64, status int, errMsg, debug, reqID string, final bool) {
-	cost := s.costForAttempt(prov.ID, upModel, prompt, compl, cached)
 	rec := RequestLog{
-		Time: time.Now().Unix(), ReqID: reqID, Final: final, KeyNote: keyNote, ClientKey: clientKey, CostMicros: cost,
+		Time: time.Now().Unix(), ReqID: reqID, Final: final, KeyNote: keyNote, ClientKey: clientKey,
 		Model: platformName,
 		Provider: prov.Name, ProviderID: prov.ID, UpModel: upModel, UpKey: upKey, Status: status,
 		HTTPStatus: extractHTTPStatus(debug, errMsg, status),
@@ -1480,13 +1478,13 @@ func (s *Server) recordAttemptStatus(prov Provider, platformName, upModel, keyNo
 	}
 	s.db.InsertLog(rec)
 	if final && s.quota != nil && clientKey != "" {
-		s.quota.AddUsage(clientKey, prompt, compl, cost, time.Now())
+		s.quota.AddUsage(clientKey, prompt, compl, time.Now())
 	}
 	if status == statusCanceled {
 		return
 	}
 	isErr := status == 1
-	s.db.UpsertStatCost(time.Now().Format("2006-01-02"), prov.ID, platformName, isErr, prompt, compl, cached, cost, latency, ttft, final)
+	s.db.UpsertStat(time.Now().Format("2006-01-02"), prov.ID, platformName, isErr, prompt, compl, cached, latency, ttft, final)
 	s.metrics.Observe(prov.Name, platformName, isErr, latency, ttft, prompt, compl, cached)
 }
 
@@ -1956,7 +1954,6 @@ func (s *Server) handleProviderModelByID(w http.ResponseWriter, r *http.Request)
 			Caps    []string `json:"caps"`
 			Note    *string  `json:"note"`
 			Enabled *bool    `json:"enabled"`
-			Pricing *Pricing `json:"pricing"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid_request", "请求体不合法")
@@ -1980,10 +1977,6 @@ func (s *Server) handleProviderModelByID(w http.ResponseWriter, r *http.Request)
 				}
 				if body.Enabled != nil {
 					c.ProviderModels[i].Enabled = *body.Enabled
-				}
-				if body.Pricing != nil {
-					// 全 0 视为清除定价（存 nil，保持配置精简）
-					c.ProviderModels[i].Pricing = normalizePricing(body.Pricing)
 				}
 			}
 		})
@@ -2269,8 +2262,6 @@ type keyUpsertReq struct {
 	Models            *[]string `json:"models"`
 	DailyTokenLimit   *int64    `json:"daily_token_limit"`
 	MonthlyTokenLimit *int64    `json:"monthly_token_limit"`
-	DailyCostMicros   *int64    `json:"daily_cost_micros"`
-	MonthlyCostMicros *int64    `json:"monthly_cost_micros"`
 	RateLimit         *int       `json:"rate_limit"`
 	RateWindowSec     *int       `json:"rate_window_sec"`
 	ExpiresAt         *int64    `json:"expires_at"`
@@ -2289,12 +2280,6 @@ func (b keyUpsertReq) apply(k *APIKey) {
 	}
 	if b.MonthlyTokenLimit != nil {
 		k.MonthlyTokenLimit = *b.MonthlyTokenLimit
-	}
-	if b.DailyCostMicros != nil {
-		k.DailyCostMicros = *b.DailyCostMicros
-	}
-	if b.MonthlyCostMicros != nil {
-		k.MonthlyCostMicros = *b.MonthlyCostMicros
 	}
 	if b.RateLimit != nil {
 		k.RateLimit = *b.RateLimit
@@ -2495,7 +2480,6 @@ func mergeDailyStats(rows []DailyStat) []DailyStat {
 			merged[i].PromptTok += r.PromptTok
 			merged[i].ComplTok += r.ComplTok
 			merged[i].CachedTok += r.CachedTok
-			merged[i].CostMicros += r.CostMicros
 			merged[i].LatencySum += r.LatencySum
 			continue
 		}
@@ -2541,18 +2525,13 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	rows = mergeDailyStats(rows)
 	creq, cfail, legacyRows := aggregateClientTotals(rows, s.db.DaysWithFinal())
-	var costTotal int64
-	for i := range rows {
-		costTotal += rows[i].CostMicros
-	}
-
 	fromTs := dayStartUnix(from)
 	toTs := dayStartUnix(to) + 86400 - 1 // 当天 23:59:59
 	logs := s.db.QueryLogs(fromTs, toTs, 20) // 最近请求只展示 20 条
 	writeJSON(w, http.StatusOK, map[string]any{
 		"from": from, "to": to, "rows": rows,
 		"legacy_rows": legacyRows,
-		"totals": map[string]any{"requests": reqs, "errors": errs, "client_requests": creq, "client_errors": cfail, "prompt_tokens": ptok, "completion_tokens": ctok, "cached_tokens": cktok, "total_tokens": ptok + ctok, "cost_micros": costTotal},
+		"totals": map[string]any{"requests": reqs, "errors": errs, "client_requests": creq, "client_errors": cfail, "prompt_tokens": ptok, "completion_tokens": ctok, "cached_tokens": cktok, "total_tokens": ptok + ctok},
 		"logs":   logs,
 	})
 }
@@ -2938,7 +2917,7 @@ func (s *Server) handleLogsExport(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte{0xEF, 0xBB, 0xBF}) // UTF-8 BOM
 	bw := bufio.NewWriter(w)
 	defer bw.Flush()
-	bw.WriteString("时间,密钥备注,平台模型,供应商,上游模型,上游密钥,状态,状态码,延迟ms,首字ms,输入tokens,输出tokens,错误,客户端密钥,费用USD\n")
+	bw.WriteString("时间,密钥备注,平台模型,供应商,上游模型,上游密钥,状态,状态码,延迟ms,首字ms,输入tokens,输出tokens,错误,客户端密钥\n")
 
 	const batch = 1000
 	offset := 0
@@ -2960,7 +2939,6 @@ func (s *Server) handleLogsExport(w http.ResponseWriter, r *http.Request) {
 				status, strconv.Itoa(l.HTTPStatus), strconv.FormatInt(l.Latency, 10), strconv.FormatInt(l.TTFT, 10),
 				strconv.FormatInt(l.PromptTok, 10), strconv.FormatInt(l.ComplTok, 10),
 				csvEscape(l.Error), l.ClientKey,
-				strconv.FormatFloat(float64(l.CostMicros)/1e6, 'f', 6, 64),
 			}
 			bw.WriteString(strings.Join(fields, ",") + "\n")
 		}

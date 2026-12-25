@@ -118,7 +118,6 @@ a{color:inherit;text-decoration:none}
 .quota-bar>i{display:block;height:100%;border-radius:3px;background:var(--bar-fill)}
 .quota-warn>i{background:oklch(.8 .15 75)}
 .quota-full>i{background:var(--danger,oklch(.62 .2 25))}
-.price-tag{font-size:var(--fs-2xs);color:var(--muted-fg);font-variant-numeric:tabular-nums;white-space:nowrap}
 .metric{min-height:112px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px 18px;display:flex;flex-direction:column;box-shadow:0 1px 2px rgb(0 0 0/.03)}
 .metric-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .metric-label{font-size:var(--fs-xs);font-weight:500;color:var(--muted-fg)}

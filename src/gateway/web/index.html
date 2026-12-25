@@ -91,7 +91,7 @@
           <div class="card-head"><h3 id="statRowsTitle">用量明细 · 按 日期 × 供应商 × 平台模型</h3></div>
           <div id="probeResult" style="margin-bottom:12px"></div>
           <div class="table-wrap">
-            <table id="statTable"><thead><tr><th>日期</th><th>供应商</th><th>平台模型</th><th>请求</th><th>错误</th><th>输入 tokens</th><th>输出 tokens</th><th>缓存 tokens</th><th>费用 (USD)</th><th>平均延迟</th><th>首字 (ms)</th><th>解码速度 (tok/s)</th></tr></thead><tbody></tbody></table>
+            <table id="statTable"><thead><tr><th>日期</th><th>供应商</th><th>平台模型</th><th>请求</th><th>错误</th><th>输入 tokens</th><th>输出 tokens</th><th>缓存 tokens</th><th>平均延迟</th><th>首字 (ms)</th><th>解码速度 (tok/s)</th></tr></thead><tbody></tbody></table>
           </div>
         </div>
         <div class="card">
@@ -207,7 +207,7 @@
           <button class="btn btn-sm" onclick="openKeyModal()"><span class="ic" data-ic="plus"></span>新建密钥</button>
         </div>
       </div>
-      <p class="muted-xs" style="margin:-6px 0 14px">每个密钥可限定「允许使用的模型」与日/月 token·费用配额、速率限制、过期时间；留空表示不限制。调用方用不在白名单内的模型会收到 403，超配额收到 429。</p>
+      <p class="muted-xs" style="margin:-6px 0 14px">每个密钥可限定「允许使用的模型」与日/月 token 配额、速率限制、过期时间；留空表示不限制。调用方用不在白名单内的模型会收到 403，超配额收到 429。</p>
       <div class="card" style="padding:14px 20px">
         <div class="table-wrap">
           <table id="keyTable"><thead><tr><th>密钥</th><th style="width:180px">备注</th><th>可用模型</th><th>今日 / 本月用量</th><th>创建时间</th><th style="width:90px">操作</th></tr></thead><tbody></tbody></table>
@@ -432,11 +432,10 @@ print(resp.choices[0].message.content)</pre>
           <p class="guide-p">「密钥」页创建的是<b>调用方密钥</b>（<code>sk-…</code>），用于鉴权网关本身，与上游供应商的 key 无关。支持备注、复制、删除；先填备注再点「新建密钥」。</p>
           <ul class="guide-steps">
             <li><b>可用模型白名单</b>：不勾选 = 全部可用；勾选后该密钥只能调用所选模型，越权返回 <code>403 model_forbidden</code>。</li>
-            <li><b>日/月 token·费用配额</b>：按业务请求（final=1）累计输入+输出 tokens 与费用（USD）；超限返回 429 并带 <code>Retry-After</code> 与重置时间。留空/0 = 不限，不受理排队或降级。</li>
+            <li><b>日/月 token 配额</b>：按业务请求（final=1）累计输入+输出 tokens；超限返回 429 并带 <code>Retry-After</code> 与重置时间。留空/0 = 不限，不受理排队或降级。</li>
             <li><b>速率限制</b>：每密钥独立滑动窗口（次数/秒），超限返回 429 <code>rate_limited</code>。</li>
             <li><b>过期时间</b>：到期后返回 401 <code>key_expired</code>，不删除配置。</li>
-            <li><b>用量与进度条</b>：列表展示今日/本月请求数、tokens、费用，并按配额显示进度（≥80% 黄、≥100% 红）。</li>
-            <li><b>模型定价</b>：在「供应商 → 模型列表」点铅笔图标设置输入/输出/缓存输入价（<b>美元 / 百万 tokens</b>），未定价模型费用记 0。</li>
+            <li><b>用量与进度条</b>：列表展示今日/本月请求数、tokens，并按配额显示进度（≥80% 黄、≥100% 红）。</li>
           </ul>
         </div>
         <div class="card" id="g-7">
@@ -446,7 +445,6 @@ print(resp.choices[0].message.content)</pre>
             <li><b>错误数</b>：最终失败的业务请求数（一次请求内部多次尝试失败但最终成功，不计错误）；成功率 = (请求数-错误数)/请求数。</li>
             <li><b>输入/输出 tokens</b>：上游返回的 usage 口径（输入=提示词，输出=补全）；<b>总 tokens</b> = 输入+输出；大数自动显示为 万/亿，悬停可看精确值。</li>
             <li><b>平均缓存率</b>：缓存命中 tokens ÷ 输入 tokens。</li>
-            <li><b>费用 (USD)</b>：按「成员定价 × tokens」累计微美元（1 美元 = 1,000,000 微美元），展示 6 位小数；未定价模型费用记 0，历史日志无定价亦记 0。定价在「供应商 → 模型列表」的铅笔图标中设置。</li>
             <li><b>范围</b>：今天 / 昨天 / 近三天 / 近7天 / 近30天 / 近半年 / 近一年 / 全部 / 自定义起止；统计页每 10 秒自动刷新（仅页签激活时），也可点「刷新」手动刷。</li>
             <li><b>用量明细</b>：按 日期 × 供应商 × 平台模型 汇总。</li>
             <li><b>首字 (ms)</b>：流式请求从发出到收到首个内容块（含推理 token）的平均时间（TTFT）。</li>
@@ -456,8 +454,8 @@ print(resp.choices[0].message.content)</pre>
         <div class="card" id="g-8">
           <div class="card-head"><h3>⑧ 日志与调试</h3></div>
           <ul class="guide-steps">
-            <li>日志记录每次尝试：时间、客户端密钥、密钥备注、平台模型、供应商、上游模型、上游密钥、延迟、tokens、费用（USD）、结果与错误信息。</li>
-            <li>支持服务端分页与按条件筛选（含「客户端密钥」完整值或掩码）；导出 CSV 与当前筛选同条件，含费用列。</li>
+            <li>日志记录每次尝试：时间、客户端密钥、密钥备注、平台模型、供应商、上游模型、上游密钥、延迟、tokens、结果与错误信息。</li>
+            <li>支持服务端分页与按条件筛选（含「客户端密钥」完整值或掩码）；保存天数在「设置」里调整（默认 30 天，过期自动清理）。</li>
             <li><b>调试模式</b>（设置页开关）：开启后记录客户端与上游的完整请求/响应报文（各截断 8KB），点击日志/统计页的结果徽章即可查看；即使关闭，失败记录也会自动保存 HTTP 状态码与上游错误响应，排障用。</li>
           </ul>
         </div>
@@ -482,7 +480,7 @@ print(resp.choices[0].message.content)</pre>
             <li><code>403 model_forbidden</code>：该密钥不在模型白名单内。</li>
             <li><code>404 model_not_found</code>：模型名/别名拼错，或平台模型被停用。</li>
             <li><code>429 rate_limited</code>：所有 key 的并发/时间窗限流都已满，稍后重试，或提高 key 的上限 / 增加密钥。</li>
-            <li><code>429 daily_token_limit / monthly_token_limit / daily_cost_limit / monthly_cost_limit</code>：客户端密钥配额超限，响应带 <code>Retry-After</code> 与重置时间。</li>
+            <li><code>429 daily_token_limit / monthly_token_limit</code>：客户端密钥 token 配额超限，响应带 <code>Retry-After</code> 与重置时间。</li>
             <li><b>首字前心跳</b>：上游思考时间长（大上下文推理模型常见 10~60 秒）时，客户端可能先超时断开，日志记为「中断」。开启心跳后网关会定期发 <code>: keepalive</code> 注释帧保活，客户端就不会再误判空闲。</li>
             <li><b>结果三态</b>：<span class="badge badge-ok">成功</span> 正常完成；<span class="badge badge-err">失败</span> 上游报错（计入错误率）；<span class="badge badge-warn">中断</span> 客户端自己断开了连接（超时、取消、关闭页面），不计入错误率、也不冷却密钥/供应商。</li>
             <li><b>首字超时 / 停滞超时</b>：错误信息里会写明「首字超时（N 秒内上游无响应）」或「流中停滞超时（N 秒无新数据）」，前者已自动重试过，后者是流式输出中途中断。</li>
@@ -643,14 +641,6 @@ print(resp.choices[0].message.content)</pre>
       <div class="form-row">
         <label class="label">每月 token 上限（0=不限）</label>
         <input id="fApiKeyMonthTok" class="input input-sm" type="number" min="0" value="0">
-      </div>
-      <div class="form-row">
-        <label class="label">每日费用上限（USD，0=不限）</label>
-        <input id="fApiKeyDayCost" class="input input-sm" type="number" min="0" step="0.000001" value="0">
-      </div>
-      <div class="form-row">
-        <label class="label">每月费用上限（USD，0=不限）</label>
-        <input id="fApiKeyMonthCost" class="input input-sm" type="number" min="0" step="0.000001" value="0">
       </div>
       <div class="form-row">
         <label class="label">速率限制：窗口内请求数（0=不限）</label>
