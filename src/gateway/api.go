@@ -56,6 +56,8 @@ type Server struct {
 
 	db *DB // SQLite：请求日志 + 每日统计
 
+	quota *QuotaManager // 客户端密钥配额/限流运行态
+
 	upMu sync.RWMutex
 	ups  map[string]*upstream
 
@@ -95,6 +97,7 @@ func NewServer(store *Store, version string) *Server {
 		log.Fatalf("[gateway] SQLite 打开失败: %v", err)
 	}
 	s.db = db
+	s.quota = NewQuotaManager(db)
 	db.MigrateJSONL(dataDir)
 	db.MigrateConfigStats(store)
 	// 日志按设置保留天数清理（默认 30 天，每小时巡一次）；统计固定留 90 天
@@ -175,15 +178,16 @@ func readJSON(r *http.Request, v any) error {
 	return dec.Decode(v)
 }
 
-// checkAPIKey 校验 Bearer 密钥（常数时间比较）。
-func (s *Server) checkAPIKey(r *http.Request) (APIKey, bool) {
+// checkAPIKeyEx 校验 Bearer 密钥（常数时间比较），并区分「无效」与「已过期」。
+// 返回的 code 为空表示通过；"key_expired" 表示密钥已过期；"invalid_api_key" 表示无效/停用。
+func (s *Server) checkAPIKeyEx(r *http.Request) (APIKey, string) {
 	h := r.Header.Get("Authorization")
 	if !strings.HasPrefix(h, "Bearer ") {
-		return APIKey{}, false
+		return APIKey{}, "invalid_api_key"
 	}
 	key := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
 	if key == "" {
-		return APIKey{}, false
+		return APIKey{}, "invalid_api_key"
 	}
 	var out APIKey
 	found := false
@@ -198,7 +202,19 @@ func (s *Server) checkAPIKey(r *http.Request) (APIKey, bool) {
 			}
 		}
 	})
-	return out, found
+	if !found {
+		return APIKey{}, "invalid_api_key"
+	}
+	if out.ExpiresAt > 0 && time.Now().Unix() >= out.ExpiresAt {
+		return APIKey{}, "key_expired"
+	}
+	return out, ""
+}
+
+// checkAPIKey 校验 Bearer 密钥（兼容旧调用）。
+func (s *Server) checkAPIKey(r *http.Request) (APIKey, bool) {
+	k, code := s.checkAPIKeyEx(r)
+	return k, code == ""
 }
 
 // stickyKeyFromRequest 会话粘性键：优先 X-Session-Id，否则取最后一条 user 消息哈希。
@@ -236,8 +252,12 @@ type attemptInfo struct {
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
-	key, ok := s.checkAPIKey(r)
-	if !ok {
+	key, kcode := s.checkAPIKeyEx(r)
+	if kcode != "" {
+		if kcode == "key_expired" {
+			writeErr(w, http.StatusUnauthorized, "key_expired", "该 API Key 已过期，请更换密钥")
+			return
+		}
 		writeErr(w, http.StatusUnauthorized, "invalid_api_key", "无效的 API Key")
 		return
 	}
@@ -276,6 +296,18 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, payload ma
 		writeErr(w, http.StatusForbidden, "model_forbidden",
 			"该 API Key 无权使用模型: "+modelName)
 		return
+	}
+	// 客户端密钥配额与限流（日/月 token、日/月费用、速率；过期在鉴权时已拦截）
+	if s.quota != nil {
+		now := time.Now()
+		if d := s.quota.Check(key, now); d != nil {
+			if d.RetryAfter > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfter))
+			}
+			writeErr(w, d.Status, d.Code, d.Message)
+			return
+		}
+		s.quota.RecordRequest(key, now)
 	}
 	wantStream := false
 	if b, ok := payload["stream"].(bool); ok {
@@ -376,7 +408,7 @@ func (s *Server) runAttempts(w http.ResponseWriter, r *http.Request, pm Platform
 			continue
 		}
 		tried++
-		res := s.tryMember(r, w, a.prov, a.pmod, pm, payload, wantStream, key.Note, settings, debugReq, reqID)
+		res := s.tryMember(r, w, a.prov, a.pmod, pm, payload, wantStream, key.Note, MaskKey(key.Key), settings, debugReq, reqID)
 		if res.handled {
 			if res.status == http.StatusOK {
 				if stickyKey != "" && pm.Strategy == "sticky" {
@@ -488,14 +520,14 @@ type attemptResult struct {
 // 全部 key 失败才把该成员判为失败（handled=false，交回成员级故障转移）。
 // 超时策略：首字超时/网络错误按配置在同 key 上重试，重试用尽再换 key、换供应商。
 // 非 key 级 4xx（如 400/404 请求本身有误）直接写回客户端，不再轮换。
-func (s *Server) tryMember(r *http.Request, w http.ResponseWriter, prov Provider, pmod ProviderModel, pm PlatformModel, payload map[string]any, wantStream bool, keyNote string, settings Settings, clientReq, reqID string) attemptResult {
+func (s *Server) tryMember(r *http.Request, w http.ResponseWriter, prov Provider, pmod ProviderModel, pm PlatformModel, payload map[string]any, wantStream bool, keyNote, clientKey string, settings Settings, clientReq, reqID string) attemptResult {
 	memberKey := pm.ID + "|" + pmod.ID
 	s.router.Inflight(memberKey, 1)
 	defer s.router.Inflight(memberKey, -1)
 
 	keys := prov.EnabledKeys()
 	if len(keys) == 0 {
-		s.recordAttempt(prov, pm.Name, pmod.Model, keyNote, "", wantStream, 0, 0, 0, 0, 0, true, "无可用密钥", "", reqID, false)
+		s.recordAttempt(prov, pm.Name, pmod.Model, keyNote, clientKey, "", wantStream, 0, 0, 0, 0, 0, true, "无可用密钥", "", reqID, false)
 		return attemptResult{handled: false, errMsg: prov.Name + ": 无可用密钥"}
 	}
 
@@ -529,7 +561,7 @@ func (s *Server) tryMember(r *http.Request, w http.ResponseWriter, prov Provider
 		byCand[ck] = k
 	}
 	if len(cands) == 0 {
-		s.recordAttempt(prov, pm.Name, pmod.Model, keyNote, "", wantStream, 0, 0, 0, 0, 0, true, "限流：全部密钥并发已满", "", reqID, false)
+		s.recordAttempt(prov, pm.Name, pmod.Model, keyNote, clientKey, "", wantStream, 0, 0, 0, 0, 0, true, "限流：全部密钥并发已满", "", reqID, false)
 		return attemptResult{handled: false, saturated: true, errMsg: prov.Name + ": 全部密钥并发已满"}
 	}
 	// 密钥池负载策略（每个供应商独立配置）：round-robin / least-inflight / sticky
@@ -570,7 +602,7 @@ func (s *Server) tryMember(r *http.Request, w http.ResponseWriter, prov Provider
 		s.router.Inflight(cd.Key, 1)
 		call := &keyCall{
 			r: r, w: w, prov: prov, pmod: pmod, pm: pm, up: up, pk: pk, keyMask: keyMask, candKey: cd.Key,
-			payload: payload, wantStream: wantStream, keyNote: keyNote, settings: settings,
+			payload: payload, wantStream: wantStream, keyNote: keyNote, clientKey: clientKey, settings: settings,
 			clientReq: clientReq, reqID: reqID,
 			firstByteSec: firstByteSec, stallSec: stallSec,
 		}
@@ -612,6 +644,7 @@ type keyCall struct {
 	payload    map[string]any
 	wantStream bool
 	keyNote    string
+	clientKey  string // 客户端密钥掩码（日志/配额归属）
 	settings   Settings
 	clientReq  string
 	reqID      string
@@ -692,10 +725,10 @@ func (s *Server) handleSuccessResponse(c *keyCall, resp *http.Response, sw *sseW
 			}
 			if timeoutKind == 0 && clientGone(c.r, serr) {
 				resp.Body.Close()
-				s.recordAttemptStatus(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), ttft, prompt, compl, cached, statusCanceled, cancelMsg(committed, serr), dbg, c.reqID, false)
+				s.recordAttemptStatus(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.clientKey, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), ttft, prompt, compl, cached, statusCanceled, cancelMsg(committed, serr), dbg, c.reqID, false)
 				return attemptResult{handled: committed, status: http.StatusOK, errMsg: cancelMsg(committed, serr)}, false
 			}
-			s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), 0, 0, 0, 0, true, msg, dbg, c.reqID, false, resp.StatusCode)
+			s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.clientKey, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), 0, 0, 0, 0, true, msg, dbg, c.reqID, false, resp.StatusCode)
 			if committed {
 				resp.Body.Close()
 				return attemptResult{handled: true, status: http.StatusOK, errMsg: msg}, false
@@ -724,7 +757,7 @@ func (s *Server) handleSuccessResponse(c *keyCall, resp *http.Response, sw *sseW
 			if dbg == "" {
 				dbg = buildFailureDiagnostic(resp.StatusCode, respHead, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask)
 			}
-			s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), 0, 0, 0, 0, true, msg, dbg, c.reqID, false, resp.StatusCode)
+			s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.clientKey, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), 0, 0, 0, 0, true, msg, dbg, c.reqID, false, resp.StatusCode)
 			s.router.MarkFailure(c.candKey, c.settings.CooldownBaseSec, c.settings.CooldownMaxSec)
 			s.router.MarkProviderFailure(c.prov.ID, 3, 60)
 			return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %s", c.prov.Name, c.keyMask, msg)}, true
@@ -734,7 +767,7 @@ func (s *Server) handleSuccessResponse(c *keyCall, resp *http.Response, sw *sseW
 	s.router.MarkProviderSuccess(c.prov.ID)
 	dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, resp.StatusCode, respHead)
 	// 成功即本次业务请求的终态，final 恒为 true（与是否为最后一个成员无关）
-	s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), ttft, prompt, compl, cached, false, "", dbg, c.reqID, true, http.StatusOK)
+	s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.clientKey, c.keyMask, c.wantStream, time.Since(start).Milliseconds(), ttft, prompt, compl, cached, false, "", dbg, c.reqID, true, http.StatusOK)
 	return attemptResult{handled: true, status: http.StatusOK, prompt: prompt, compl: compl}, false
 }
 
@@ -749,7 +782,7 @@ func (s *Server) handleUpstreamError(c *keyCall, resp *http.Response, upReqBody 
 	if dbg == "" {
 		dbg = buildFailureDiagnostic(resp.StatusCode, body, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask)
 	}
-	s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, true, fmt.Sprintf("%d %s", resp.StatusCode, msg), dbg, c.reqID, false, resp.StatusCode)
+	s.recordAttemptHTTP(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.clientKey, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, true, fmt.Sprintf("%d %s", resp.StatusCode, msg), dbg, c.reqID, false, resp.StatusCode)
 	switch {
 	case resp.StatusCode == http.StatusPaymentRequired:
 		// 余额/额度耗尽（402）：整个供应商跳过一段时间，避免每次请求都白打一圈密钥
@@ -776,13 +809,13 @@ func (s *Server) handleNoResponse(c *keyCall, err error, upReqBody []byte, laten
 	if timeoutKind == 0 && clientGone(c.r, err) {
 		// 客户端自己断开：不是上游的锅，不冷却密钥/供应商，也不计入错误率
 		dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, 0, nil)
-		s.recordAttemptStatus(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, statusCanceled, cancelMsg(false, err), dbg, c.reqID, false)
+		s.recordAttemptStatus(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.clientKey, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, statusCanceled, cancelMsg(false, err), dbg, c.reqID, false)
 		return attemptResult{handled: false, errMsg: fmt.Sprintf("%s(%s): %s", c.prov.Name, c.keyMask, cancelMsg(false, err))}, false
 	}
 	s.router.MarkFailure(c.candKey, c.settings.CooldownBaseSec, c.settings.CooldownMaxSec)
 	s.router.MarkProviderFailure(c.prov.ID, 3, 60)
 	dbg := buildDebugPayload(c.clientReq, upReqBody, c.up.baseURL+"/chat/completions", c.pmod.Model, c.keyMask, 0, nil)
-	s.recordAttempt(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, true, msg, dbg, c.reqID, false)
+	s.recordAttempt(c.prov, c.pm.Name, c.pmod.Model, c.keyNote, c.clientKey, c.keyMask, c.wantStream, latency, 0, 0, 0, 0, true, msg, dbg, c.reqID, false)
 	if sw != nil && sw.Committed() {
 		// 已发过心跳（客户端已收到 200）：只能把错误写进流里，无法再重试
 		sw.ErrorEvent(msg)
@@ -1273,8 +1306,12 @@ func truncateRunes(s string, n int) string {
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
-	key, ok := s.checkAPIKey(r)
-	if !ok {
+	key, kcode := s.checkAPIKeyEx(r)
+	if kcode != "" {
+		if kcode == "key_expired" {
+			writeErr(w, http.StatusUnauthorized, "key_expired", "该 API Key 已过期，请更换密钥")
+			return
+		}
 		writeErr(w, http.StatusUnauthorized, "invalid_api_key", "无效的 API Key")
 		return
 	}
@@ -1394,22 +1431,24 @@ func (s *Server) deepProbe(provs []Provider) map[string]any {
 // 日志状态：0=成功 1=上游失败 2=客户端主动断开（不计入错误率，也不惩罚密钥/供应商）
 const statusCanceled = 2
 
-func (s *Server) recordAttempt(prov Provider, platformName, upModel, keyNote, upKey string, stream bool, latency, ttft int64, prompt, compl, cached int64, isErr bool, errMsg, debug, reqID string, final bool) {
+func (s *Server) recordAttempt(prov Provider, platformName, upModel, keyNote, clientKey, upKey string, stream bool, latency, ttft int64, prompt, compl, cached int64, isErr bool, errMsg, debug, reqID string, final bool) {
 	status := 0
 	if isErr {
 		status = 1
 	}
-	s.recordAttemptStatus(prov, platformName, upModel, keyNote, upKey, stream, latency, ttft, prompt, compl, cached, status, errMsg, debug, reqID, final)
+	s.recordAttemptStatus(prov, platformName, upModel, keyNote, clientKey, upKey, stream, latency, ttft, prompt, compl, cached, status, errMsg, debug, reqID, final)
 }
 
 // recordAttemptHTTP 与 recordAttempt 相同，但显式带上上游 HTTP 状态码（优先于解析推断）。
-func (s *Server) recordAttemptHTTP(prov Provider, platformName, upModel, keyNote, upKey string, stream bool, latency, ttft int64, prompt, compl, cached int64, isErr bool, errMsg, debug, reqID string, final bool, httpStatus int) {
+func (s *Server) recordAttemptHTTP(prov Provider, platformName, upModel, keyNote, clientKey, upKey string, stream bool, latency, ttft int64, prompt, compl, cached int64, isErr bool, errMsg, debug, reqID string, final bool, httpStatus int) {
 	status := 0
 	if isErr {
 		status = 1
 	}
+	cost := s.costForAttempt(prov.ID, upModel, prompt, compl, cached)
 	rec := RequestLog{
-		Time: time.Now().Unix(), ReqID: reqID, Final: final, KeyNote: keyNote, Model: platformName,
+		Time: time.Now().Unix(), ReqID: reqID, Final: final, KeyNote: keyNote, ClientKey: clientKey, CostMicros: cost,
+		Model: platformName,
 		Provider: prov.Name, ProviderID: prov.ID, UpModel: upModel, UpKey: upKey, Status: status,
 		HTTPStatus: httpStatus,
 		Latency: latency, TTFT: ttft, Stream: stream, PromptTok: prompt, ComplTok: compl, CachedTok: cached, Error: errMsg, Debug: debug,
@@ -1418,28 +1457,36 @@ func (s *Server) recordAttemptHTTP(prov Provider, platformName, upModel, keyNote
 		rec.HTTPStatus = extractHTTPStatus(debug, errMsg, status)
 	}
 	s.db.InsertLog(rec)
+	if final && s.quota != nil && clientKey != "" {
+		s.quota.AddUsage(clientKey, prompt, compl, cost, time.Now())
+	}
 	if status == statusCanceled {
 		return
 	}
 	s.metrics.Observe(prov.Name, platformName, isErr, latency, ttft, prompt, compl, cached)
-	s.db.UpsertStat(time.Now().Format("2006-01-02"), prov.ID, platformName, isErr, prompt, compl, cached, latency, ttft, final)
+	s.db.UpsertStatCost(time.Now().Format("2006-01-02"), prov.ID, platformName, isErr, prompt, compl, cached, cost, latency, ttft, final)
 }
 
 // recordAttemptStatus 按显式状态落日志；status=2（客户端断开）只写明细，不进每日统计与指标，
 // 避免把「客户端自己不等了」算成上游故障。
-func (s *Server) recordAttemptStatus(prov Provider, platformName, upModel, keyNote, upKey string, stream bool, latency, ttft int64, prompt, compl, cached int64, status int, errMsg, debug, reqID string, final bool) {
+func (s *Server) recordAttemptStatus(prov Provider, platformName, upModel, keyNote, clientKey, upKey string, stream bool, latency, ttft int64, prompt, compl, cached int64, status int, errMsg, debug, reqID string, final bool) {
+	cost := s.costForAttempt(prov.ID, upModel, prompt, compl, cached)
 	rec := RequestLog{
-		Time: time.Now().Unix(), ReqID: reqID, Final: final, KeyNote: keyNote, Model: platformName,
+		Time: time.Now().Unix(), ReqID: reqID, Final: final, KeyNote: keyNote, ClientKey: clientKey, CostMicros: cost,
+		Model: platformName,
 		Provider: prov.Name, ProviderID: prov.ID, UpModel: upModel, UpKey: upKey, Status: status,
 		HTTPStatus: extractHTTPStatus(debug, errMsg, status),
 		Latency: latency, TTFT: ttft, Stream: stream, PromptTok: prompt, ComplTok: compl, CachedTok: cached, Error: errMsg, Debug: debug,
 	}
 	s.db.InsertLog(rec)
+	if final && s.quota != nil && clientKey != "" {
+		s.quota.AddUsage(clientKey, prompt, compl, cost, time.Now())
+	}
 	if status == statusCanceled {
 		return
 	}
 	isErr := status == 1
-	s.db.UpsertStat(time.Now().Format("2006-01-02"), prov.ID, platformName, isErr, prompt, compl, cached, latency, ttft, final)
+	s.db.UpsertStatCost(time.Now().Format("2006-01-02"), prov.ID, platformName, isErr, prompt, compl, cached, cost, latency, ttft, final)
 	s.metrics.Observe(prov.Name, platformName, isErr, latency, ttft, prompt, compl, cached)
 }
 
@@ -1903,27 +1950,47 @@ func (s *Server) handleProviderModelByID(w http.ResponseWriter, r *http.Request)
 	id := r.PathValue("id")
 	switch r.Method {
 	case http.MethodPut:
-		var body ProviderModel
+		// 用指针区分「未传该字段」与「传了零值」：只改传入的字段，互不覆盖。
+		var body struct {
+			Model   string   `json:"model"`
+			Caps    []string `json:"caps"`
+			Note    *string  `json:"note"`
+			Enabled *bool    `json:"enabled"`
+			Pricing *Pricing `json:"pricing"`
+		}
 		if err := readJSON(r, &body); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid_request", "请求体不合法")
 			return
 		}
+		found := false
 		s.store.Update(func(c *Config) {
 			for i := range c.ProviderModels {
-				if c.ProviderModels[i].ID == id {
-					if body.Model != "" {
-						c.ProviderModels[i].Model = body.Model
-					}
-					if body.Caps != nil {
-						c.ProviderModels[i].Caps = body.Caps
-					}
-					if body.Note != "" {
-						c.ProviderModels[i].Note = body.Note
-					}
-					c.ProviderModels[i].Enabled = body.Enabled
+				if c.ProviderModels[i].ID != id {
+					continue
+				}
+				found = true
+				if body.Model != "" {
+					c.ProviderModels[i].Model = body.Model
+				}
+				if body.Caps != nil {
+					c.ProviderModels[i].Caps = body.Caps
+				}
+				if body.Note != nil {
+					c.ProviderModels[i].Note = *body.Note
+				}
+				if body.Enabled != nil {
+					c.ProviderModels[i].Enabled = *body.Enabled
+				}
+				if body.Pricing != nil {
+					// 全 0 视为清除定价（存 nil，保持配置精简）
+					c.ProviderModels[i].Pricing = normalizePricing(body.Pricing)
 				}
 			}
 		})
+		if !found {
+			writeErr(w, http.StatusNotFound, "not_found", "供应商模型不存在")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	case http.MethodDelete:
 		s.store.Update(func(c *Config) {
@@ -2196,22 +2263,80 @@ func (s *Server) handlePlatformModelByID(w http.ResponseWriter, r *http.Request)
 
 // ---------- 密钥管理 ----------
 
+// keyUpsertReq 客户端密钥新建/编辑请求体：全部可选，指针用于区分「未传」与零值清零。
+type keyUpsertReq struct {
+	Note              *string   `json:"note"`
+	Models            *[]string `json:"models"`
+	DailyTokenLimit   *int64    `json:"daily_token_limit"`
+	MonthlyTokenLimit *int64    `json:"monthly_token_limit"`
+	DailyCostMicros   *int64    `json:"daily_cost_micros"`
+	MonthlyCostMicros *int64    `json:"monthly_cost_micros"`
+	RateLimit         *int       `json:"rate_limit"`
+	RateWindowSec     *int       `json:"rate_window_sec"`
+	ExpiresAt         *int64    `json:"expires_at"`
+}
+
+// apply 把请求里出现的字段写到密钥对象上，并做配额清洗。
+func (b keyUpsertReq) apply(k *APIKey) {
+	if b.Note != nil {
+		k.Note = *b.Note
+	}
+	if b.Models != nil {
+		k.Models = cleanModelList(*b.Models)
+	}
+	if b.DailyTokenLimit != nil {
+		k.DailyTokenLimit = *b.DailyTokenLimit
+	}
+	if b.MonthlyTokenLimit != nil {
+		k.MonthlyTokenLimit = *b.MonthlyTokenLimit
+	}
+	if b.DailyCostMicros != nil {
+		k.DailyCostMicros = *b.DailyCostMicros
+	}
+	if b.MonthlyCostMicros != nil {
+		k.MonthlyCostMicros = *b.MonthlyCostMicros
+	}
+	if b.RateLimit != nil {
+		k.RateLimit = *b.RateLimit
+	}
+	if b.RateWindowSec != nil {
+		k.RateWindowSec = *b.RateWindowSec
+	}
+	if b.ExpiresAt != nil {
+		k.ExpiresAt = *b.ExpiresAt
+	}
+	normalizeAPIKeyQuota(k)
+}
+
+// kvOut 密钥列表输出：附带今日/本月用量（业务请求口径）。
+type kvOut struct {
+	APIKey
+	UsageToday KeyUsageAgg `json:"usage_today"`
+	UsageMonth KeyUsageAgg `json:"usage_month"`
+}
+
 func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		out := []APIKey{}
-		s.store.View(func(c *Config) { out = append(out, c.APIKeys...) })
+		now := time.Now()
+		today := s.db.ClientKeyUsageSince(startOfDay(now).Unix())
+		month := s.db.ClientKeyUsageSince(startOfMonth(now).Unix())
+		out := []kvOut{}
+		s.store.View(func(c *Config) {
+			for _, k := range c.APIKeys {
+				mask := MaskKey(k.Key)
+				out = append(out, kvOut{APIKey: k, UsageToday: today[mask], UsageMonth: month[mask]})
+			}
+		})
 		writeJSON(w, http.StatusOK, out)
 	case http.MethodPost:
-		var body struct {
-			Note   string   `json:"note"`
-			Models []string `json:"models"`
-		}
+		var body keyUpsertReq
 		_ = readJSON(r, &body)
 		var raw [16]byte
 		_, _ = rand.Read(raw[:])
 		key := "sk-" + hex.EncodeToString(raw[:])
-		nk := APIKey{Key: key, Note: body.Note, CreatedAt: time.Now().Unix(), Models: cleanModelList(body.Models)}
+		nk := APIKey{Key: key, CreatedAt: time.Now().Unix()}
+		body.apply(&nk)
 		s.store.Update(func(c *Config) { c.APIKeys = append(c.APIKeys, nk) })
 		writeJSON(w, http.StatusOK, nk)
 	default:
@@ -2243,10 +2368,7 @@ func cleanModelList(in []string) []string {
 func (s *Server) handleKeyByID(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 	if r.Method == http.MethodPut || r.Method == http.MethodPatch {
-		var body struct {
-			Note   *string   `json:"note"`
-			Models *[]string `json:"models"`
-		}
+		var body keyUpsertReq
 		if err := readJSON(r, &body); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid_request", "请求体不是合法 JSON")
 			return
@@ -2258,12 +2380,7 @@ func (s *Server) handleKeyByID(w http.ResponseWriter, r *http.Request) {
 				if c.APIKeys[i].Key != key {
 					continue
 				}
-				if body.Note != nil {
-					c.APIKeys[i].Note = *body.Note
-				}
-				if body.Models != nil {
-					c.APIKeys[i].Models = cleanModelList(*body.Models)
-				}
+				body.apply(&c.APIKeys[i])
 				out, ok = c.APIKeys[i], true
 				return
 			}
@@ -2378,6 +2495,7 @@ func mergeDailyStats(rows []DailyStat) []DailyStat {
 			merged[i].PromptTok += r.PromptTok
 			merged[i].ComplTok += r.ComplTok
 			merged[i].CachedTok += r.CachedTok
+			merged[i].CostMicros += r.CostMicros
 			merged[i].LatencySum += r.LatencySum
 			continue
 		}
@@ -2423,6 +2541,10 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	rows = mergeDailyStats(rows)
 	creq, cfail, legacyRows := aggregateClientTotals(rows, s.db.DaysWithFinal())
+	var costTotal int64
+	for i := range rows {
+		costTotal += rows[i].CostMicros
+	}
 
 	fromTs := dayStartUnix(from)
 	toTs := dayStartUnix(to) + 86400 - 1 // 当天 23:59:59
@@ -2430,7 +2552,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"from": from, "to": to, "rows": rows,
 		"legacy_rows": legacyRows,
-		"totals": map[string]any{"requests": reqs, "errors": errs, "client_requests": creq, "client_errors": cfail, "prompt_tokens": ptok, "completion_tokens": ctok, "cached_tokens": cktok, "total_tokens": ptok + ctok},
+		"totals": map[string]any{"requests": reqs, "errors": errs, "client_requests": creq, "client_errors": cfail, "prompt_tokens": ptok, "completion_tokens": ctok, "cached_tokens": cktok, "total_tokens": ptok + ctok, "cost_micros": costTotal},
 		"logs":   logs,
 	})
 }
@@ -2758,6 +2880,9 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if v := strings.TrimSpace(q.Get("up_key")); v != "" {
 		f.UpKey = v
 	}
+	if v := strings.TrimSpace(q.Get("client_key")); v != "" {
+		f.ClientKey = v
+	}
 
 	total := s.db.CountLogsFiltered(f)
 	pages := (total + int64(size) - 1) / int64(size)
@@ -2803,6 +2928,9 @@ func (s *Server) handleLogsExport(w http.ResponseWriter, r *http.Request) {
 	if v := strings.TrimSpace(q.Get("up_key")); v != "" {
 		f.UpKey = v
 	}
+	if v := strings.TrimSpace(q.Get("client_key")); v != "" {
+		f.ClientKey = v
+	}
 
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="gateway-logs.csv"`)
@@ -2810,7 +2938,7 @@ func (s *Server) handleLogsExport(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte{0xEF, 0xBB, 0xBF}) // UTF-8 BOM
 	bw := bufio.NewWriter(w)
 	defer bw.Flush()
-	bw.WriteString("时间,密钥备注,平台模型,供应商,上游模型,上游密钥,状态,状态码,延迟ms,首字ms,输入tokens,输出tokens,错误\n")
+	bw.WriteString("时间,密钥备注,平台模型,供应商,上游模型,上游密钥,状态,状态码,延迟ms,首字ms,输入tokens,输出tokens,错误,客户端密钥,费用USD\n")
 
 	const batch = 1000
 	offset := 0
@@ -2828,10 +2956,11 @@ func (s *Server) handleLogsExport(w http.ResponseWriter, r *http.Request) {
 			}
 			fields := []string{
 				time.Unix(l.Time, 0).Format("2006-01-02 15:04:05"),
-				l.KeyNote, l.Model, l.Provider, l.UpModel, l.UpKey,
+				csvEscape(l.KeyNote), l.Model, l.Provider, l.UpModel, l.UpKey,
 				status, strconv.Itoa(l.HTTPStatus), strconv.FormatInt(l.Latency, 10), strconv.FormatInt(l.TTFT, 10),
 				strconv.FormatInt(l.PromptTok, 10), strconv.FormatInt(l.ComplTok, 10),
-				csvEscape(l.Error),
+				csvEscape(l.Error), l.ClientKey,
+				strconv.FormatFloat(float64(l.CostMicros)/1e6, 'f', 6, 64),
 			}
 			bw.WriteString(strings.Join(fields, ",") + "\n")
 		}

@@ -32,7 +32,7 @@ func TestRecordCanceledNotCountedAsError(t *testing.T) {
 	s := NewServer(st, "test")
 
 	prov := Provider{ID: "p_test", Name: "测试供应商"}
-	s.recordAttemptStatus(prov, "模型A", "up-a", "", "sk-xxx...yyyy", true, 9000, 0, 0, 0, 0, statusCanceled, "客户端已断开（上游尚未返回任何数据）", "", "req1", false)
+	s.recordAttemptStatus(prov, "模型A", "up-a", "", "", "sk-xxx...yyyy", true, 9000, 0, 0, 0, 0, statusCanceled, "客户端已断开（上游尚未返回任何数据）", "", "req1", false)
 
 	logs := s.db.QueryLogsRecent(10)
 	if len(logs) != 1 {

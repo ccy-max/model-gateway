@@ -191,3 +191,30 @@ test('resultBadgeClass 按状态码分色', () => {
   assert.strictEqual(P.resultBadgeClass({ http_status: 0, status: 1, error: 'x' }), 'badge-err');
   assert.strictEqual(P.resultBadgeClass({ http_status: 0, status: 2 }), 'badge-warn');
 });
+
+test('fmtUSD 微美元转美元显示', () => {
+  assert.strictEqual(P.fmtUSD(0), '$0.000000');
+  assert.strictEqual(P.fmtUSD(2700000), '$2.700000');
+  assert.strictEqual(P.fmtUSD(80, 6), '$0.000080');
+  assert.strictEqual(P.fmtUSD(1234567, 2), '$1.23');
+  assert.strictEqual(P.fmtUSD(null), '$0.000000');
+});
+
+test('priceToMicros / microsToPrice 往返', () => {
+  assert.strictEqual(P.priceToMicros('2.5'), 2500000);
+  assert.strictEqual(P.priceToMicros('0.0001'), 100);
+  assert.strictEqual(P.priceToMicros(''), 0);
+  assert.strictEqual(P.priceToMicros('-1'), 0);
+  assert.strictEqual(P.priceToMicros('abc'), 0);
+  assert.strictEqual(P.microsToPrice(2500000), '2.5');
+  assert.strictEqual(P.microsToPrice(0), '');
+});
+
+test('quotaProgress 百分比与分级', () => {
+  assert.deepStrictEqual(P.quotaProgress(100, 0), { pct: 0, cls: 'quota-none', text: '不限' });
+  assert.strictEqual(P.quotaProgress(30, 100).cls, 'quota-ok');
+  assert.strictEqual(P.quotaProgress(80, 100).cls, 'quota-warn');
+  assert.strictEqual(P.quotaProgress(100, 100).cls, 'quota-full');
+  assert.strictEqual(P.quotaProgress(150, 100).pct, 150);
+  assert.strictEqual(P.quotaProgress(150, 100).text, '150%');
+});

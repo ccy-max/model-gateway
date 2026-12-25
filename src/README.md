@@ -123,6 +123,11 @@ curl http://127.0.0.1:2325/health
 
 `weight`（分流权重）· `priority`（越小越优先，同组内才按策略分流）· `max_inflight`（并发上限）· `rate_limit` + `rate_window_sec`（滑动窗口限流）· `disabled`
 
+### 客户端密钥（APIKey）与定价
+
+- 客户端密钥：`note`（备注）· `models`（可用模型白名单）· `daily/monthly_token_limit` · `daily/monthly_cost_micros` · `rate_limit` + `rate_window_sec` · `expires_at`（Unix 秒）。配额与限流按业务请求（`final=1`）统计，超配额返回 429 并带 `Retry-After`。
+- 供应商模型定价 `ProviderModel.pricing`：`input_price` / `output_price` / `cached_input_price`，单位**微美元 / 百万 tokens**（面板按「美元 / 百万 tokens」录入）。费用落库 `cost_micros`（微美元），未定价记 0。
+
 ---
 
 ## API 端点
@@ -148,8 +153,8 @@ curl http://127.0.0.1:2325/health
 | — | `/admin/api/providers/{id}/models[/remote|/import]` | 模型目录与导入 |
 | — | `/admin/api/providers/{id}/keys` `/{key}` | 密钥池（含 24h 统计） |
 | — | `/admin/api/platform-models[/{id}]` | 平台模型与成员 |
-| GET | `/admin/api/stats` | 统计（按范围汇总 + 明细 + 最近请求） |
-| GET | `/admin/api/logs` | 日志分页（`model`/`provider_id`/`status`/`from`/`to`/`q`/`up_key`） |
+| GET | `/admin/api/stats` | 统计（按范围汇总 + 明细 + 最近请求，含 `cost_micros`） |
+| GET | `/admin/api/logs` | 日志分页（`model`/`provider_id`/`status`/`from`/`to`/`q`/`up_key`/`client_key`） |
 | GET | `/admin/api/logs/export` | 按同一筛选导出 CSV（UTF-8 BOM） |
 | — | `/admin/api/keys[/{key}]` | 客户端密钥（备注 + 可用模型白名单） |
 | — | `/admin/api/settings` | 全局设置读写 |
@@ -199,7 +204,7 @@ node --test gateway/web/*.test.js   # 前端纯函数测试
 ```
 
 发版：`git tag vX.Y.Z && git push origin main vX.Y.Z` → GitHub Actions 跑 test → 6 平台二进制 → buildx 多架构推送 GHCR。
-运维手册见 [docs/OPS.md](docs/OPS.md)，迭代计划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+运维手册见 [docs/OPS.md](docs/OPS.md)，迭代计划见 [docs/ROADMAP.md](docs/ROADMAP.md)（第二轮：[docs/ROADMAP_V2.md](docs/ROADMAP_V2.md)）。
 
 ---
 

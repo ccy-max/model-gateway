@@ -610,7 +610,7 @@ func TestStatsDateFilterAndLogReplay(t *testing.T) {
 // 旧 requests.jsonl 应一次性迁移进 SQLite 并改名 .imported。
 func TestJSONLMigration(t *testing.T) {
 	dir := t.TempDir()
-	line := `{"time":1795093073,"key_note":"默认密钥","model":"smart","provider":"p1","status":0}` + "\n"
+	line := fmt.Sprintf(`{"time":%d,"key_note":"默认密钥","model":"smart","provider":"p1","status":0}`, time.Now().Add(-time.Hour).Unix()) + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "requests.jsonl"), []byte(line), 0o600); err != nil {
 		t.Fatal(err)
 	}

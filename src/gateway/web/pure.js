@@ -139,10 +139,39 @@
     return 'badge-' + (badgeKind(l) === 'ok' ? 'ok' : badgeKind(l) === 'err' ? 'err' : 'warn');
   }
 
+  // 微美元整数 → 美元显示（$x.xxxxxx，最多 6 位小数；0 显示 $0.000000）
+  function fmtUSD(micros, digits) {
+    const d = digits == null ? 6 : digits;
+    const v = (Number(micros) || 0) / 1e6;
+    return '$' + v.toFixed(d);
+  }
+
+  // 面板「美元 / 百万 tokens」输入（最多 4 位小数）→ 微美元整数
+  function priceToMicros(s) {
+    const n = Number(String(s == null ? '' : s).trim());
+    if (!isFinite(n) || n <= 0) return 0;
+    return Math.round(n * 1e6);
+  }
+
+  // 微美元整数 → 面板价格输入框值（最多 4 位小数；0 显示空）
+  function microsToPrice(v) {
+    const n = (Number(v) || 0) / 1e6;
+    return n > 0 ? String(Math.round(n * 1e4) / 1e4) : '';
+  }
+
+  // 配额进度百分比与样式等级（0 / 0 → 不限）
+  function quotaProgress(used, limit) {
+    const u = Number(used) || 0, l = Number(limit) || 0;
+    if (l <= 0) return { pct: 0, cls: 'quota-none', text: '不限' };
+    const pct = Math.round(u * 100 / l);
+    const cls = pct >= 100 ? 'quota-full' : (pct >= 80 ? 'quota-warn' : 'quota-ok');
+    return { pct, cls, text: pct + '%' };
+  }
+
   const api = {
     esc, fmtNum, tokSpeed, decodeSpeed, avgTTFT,
     parseHeaders, normalizeKeys, fmtDur, buildLogDiagnostic, badgeKind,
-    resultCode, resultBadgeClass
+    resultCode, resultBadgeClass, fmtUSD, priceToMicros, microsToPrice, quotaProgress
   };
 
   if (typeof module !== 'undefined' && module.exports) {

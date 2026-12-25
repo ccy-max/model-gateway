@@ -57,7 +57,7 @@ func TestLogHTTPStatusPersisted(t *testing.T) {
 	st := newTestStore(t)
 	s := NewServer(st, "test")
 	prov := Provider{ID: "p1", Name: "上游"}
-	s.recordAttemptHTTP(prov, "m1", "up-m", "", "sk-xxxx...yyyy", false, 100, 0, 1, 1, 0,
+	s.recordAttemptHTTP(prov, "m1", "up-m", "", "", "sk-xxxx...yyyy", false, 100, 0, 1, 1, 0,
 		true, "429 Too many requests.", "", "r1", false, http.StatusTooManyRequests)
 
 	logs := s.db.QueryLogsRecent(1)
@@ -69,7 +69,7 @@ func TestLogHTTPStatusPersisted(t *testing.T) {
 	}
 
 	// 成功记录
-	s.recordAttemptHTTP(prov, "m1", "up-m", "", "sk-xxxx...yyyy", false, 50, 0, 1, 1, 0,
+	s.recordAttemptHTTP(prov, "m1", "up-m", "", "", "sk-xxxx...yyyy", false, 50, 0, 1, 1, 0,
 		false, "", "", "r2", true, http.StatusOK)
 	logs = s.db.QueryLogsRecent(1)
 	if logs[0].HTTPStatus != 200 {
@@ -82,7 +82,7 @@ func TestLogHTTPStatusInAPI(t *testing.T) {
 	st := newTestStore(t)
 	s := NewServer(st, "test")
 	st.Update(func(c *Config) { c.Password = "test-pass" })
-	s.recordAttemptHTTP(Provider{ID: "p1", Name: "上游"}, "m1", "up-m", "", "sk-x...y",
+	s.recordAttemptHTTP(Provider{ID: "p1", Name: "上游"}, "m1", "up-m", "", "", "sk-x...y",
 		false, 80, 0, 1, 1, 0, true, "429 Too many", "", "r1", false, http.StatusTooManyRequests)
 
 	ts := httptest.NewServer(s.Routes())
